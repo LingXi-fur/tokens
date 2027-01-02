@@ -52,12 +52,34 @@ MAX_EXCLUDE_TOOL_LEN = 64
 DEFAULT_DAYS = 7
 MIN_DAYS = 1
 MAX_DAYS = 90
+DEFAULT_COVERAGE_DAYS = 30
+MIN_COVERAGE_DAYS = 1
+MAX_COVERAGE_DAYS = 3650
+MAX_COVERAGE_MODELS = 50
+MAX_COVERAGE_UNPRICED_MODELS = 30
+MAX_COVERAGE_RECOMMENDATIONS = 20
+MAX_COVERAGE_MODEL_LEN = 160
+MAX_COVERAGE_DETAIL_LEN = 160
+MAX_COVERAGE_CMD_LEN = 512
 MAX_CONTENT_LENGTH = 16 * 1024 * 1024
 
 _CONTENT_LENGTH_RE = re.compile(rb"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE)
 _CONTROL_BIDI_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
 )
+_COVERAGE_PATH_LEAK_RE = re.compile(
+    r"(?:/Users/|/home/|[A-Za-z]:\\+Users\\+|[A-Za-z]:/+Users/+|\\+Users\\+)[^\s\"'`<>|,;\[\]]*",
+    re.IGNORECASE,
+)
+_ISO_FRAC_RE = re.compile(r"(\.\d+)(?=[+-]\d{2}:\d{2}\Z|\Z)")
+_FORBIDDEN_COVERAGE_PATH_KEYS = frozenset({
+    "path",
+    "cache_path",
+    "config_path",
+    "overrides_path",
+    "file_path",
+    "log_path",
+})
 _VALUE_FLAGS_BEFORE_MCP = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
@@ -159,6 +181,9 @@ def build_client_config(client="generic"):
 
 
 def _tool_definitions():
+    from . import sources as source_registry
+
+    all_sources = list(source_registry.NAMES)
     tools = [
         {
             "name": "tokens_usage_summary",
@@ -263,12 +288,54 @@ def _tool_definitions():
             "name": "tokens_pricing_status",
             "description": (
                 "Return read-only local pricing catalog metadata (cache presence, update time, "
-                "cached model count, bundled official model count, and user override counts). "
-                "Zero network, no file paths."
+                "cached model count, bundled official model count, and user override counts), "
+                "and optionally attach a 6-tier pricing coverage audit summary under coverage "
+                "when include_coverage is true. Zero network, no file writes, no file paths."
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "include_coverage": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Attach read-only pricing coverage audit summary across all 6 tiers "
+                            "(override, official, catalog, estimate, free, unpriced) and sanitized "
+                            "fix recommendations under coverage."
+                        ),
+                    },
+                    "days": {
+                        "type": "integer",
+                        "minimum": MIN_COVERAGE_DAYS,
+                        "maximum": MAX_COVERAGE_DAYS,
+                        "default": DEFAULT_COVERAGE_DAYS,
+                        "description": (
+                            "Coverage audit window in days ending today (1..3650, default 30; "
+                            "used when include_coverage is true)."
+                        ),
+                    },
+                    "sources": {
+                        "type": "array",
+                        "maxItems": len(all_sources),
+                        "items": {"type": "string", "enum": all_sources},
+                        "description": (
+                            "Optional list of log sources to include in coverage audit "
+                            "(claude, gemini, codex, opencode, antigravity, cline, pi, qwen, ccr)."
+                        ),
+                    },
+                    "unpriced_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "When true, restrict coverage.models to unpriced rows while keeping "
+                            "full totals, tiers, sources, unpriced_models, and recommendations."
+                        ),
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                    },
+                },
                 "additionalProperties": False,
             },
         },
@@ -1038,15 +1105,272 @@ def _user_overrides_counts():
     return total, free_count
 
 
-def _tool_pricing_status(arguments):
-    from . import pricing_catalog
+def _validate_sources(value, source_registry):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ToolArgumentError("sources must be a list of valid source names")
+    max_items = len(source_registry.NAMES)
+    if len(value) > max_items:
+        raise ToolArgumentError(
+            f"sources must contain at most {max_items} entries"
+        )
+    choices = ", ".join(sorted(source_registry.NAMES))
+    deduped = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ToolArgumentError(
+                f"sources must contain non-empty strings; choose from {choices}"
+            )
+        name = item.strip()
+        if name not in source_registry.NAMES:
+            raise ToolArgumentError(f"unknown source in sources; choose from {choices}")
+        if name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    return deduped if deduped else None
 
-    _check_unexpected_keys(arguments, ())
+
+def _reindex_records_for_tz(records, tz_obj):
+    reindexed = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        ts = rec.get("ts")
+        if isinstance(ts, str) and ts:
+            iso = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
+            iso = _ISO_FRAC_RE.sub(
+                lambda m: "." + m.group(1)[1:7].ljust(6, "0"),
+                iso,
+                count=1,
+            )
+            try:
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=tz_obj)
+                else:
+                    dt = dt.astimezone(tz_obj)
+                rec_copy = dict(rec)
+                rec_copy["date"] = dt.date().isoformat()
+                reindexed.append(rec_copy)
+                continue
+            except ValueError:
+                pass
+        reindexed.append(rec)
+    return reindexed
+
+
+def _build_local_path_prefix_re(config_mod, pricing_catalog_mod, pricing_overrides_mod):
+    raw_candidates = [
+        getattr(config_mod, "HOME", None),
+        getattr(config_mod, "CACHE_DIR", None),
+        os.environ.get("HOME"),
+        os.environ.get("USERPROFILE"),
+        os.environ.get("TOKENS_PRICING_OVERRIDES_FILE"),
+        pricing_catalog_mod.catalog_cache_path(),
+        pricing_overrides_mod.overrides_path(),
+    ]
+    prefixes = set()
+    for raw in raw_candidates:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        stripped = raw.strip()
+        variants = [stripped]
+        try:
+            real = os.path.realpath(stripped)
+            if real and real != stripped:
+                variants.append(real)
+        except (OSError, ValueError):
+            pass
+        for variant in variants:
+            base = variant.rstrip("/\\")
+            if len(base) < 2 or ("/" not in base and "\\" not in base):
+                continue
+            prefixes.add(base)
+            prefixes.add(base.replace("\\", "/"))
+            prefixes.add(base.replace("/", "\\"))
+    if not prefixes:
+        return None
+    ordered = sorted(prefixes, key=lambda item: (-len(item), item))
+    pattern = "|".join(
+        re.escape(prefix) + r"(?:[/\\][^\s\"'`<>|,;\[\]]*)?"
+        for prefix in ordered
+    )
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def _sanitize_coverage_string(
+    value,
+    prefix_re,
+    pricing_overrides_mod,
+    *,
+    max_len=None,
+    field_name=None,
+):
+    if not value:
+        return ""
+    text = value
+    if prefix_re is not None:
+        text = prefix_re.sub("[path]", text)
+    text = _COVERAGE_PATH_LEAK_RE.sub("[path]", text)
+    text = pricing_overrides_mod._rt_strip_and_redact(text, "en", redact_paths=True)
+    if prefix_re is not None:
+        text = prefix_re.sub("[path]", text)
+    text = _COVERAGE_PATH_LEAK_RE.sub("[path]", text)
+    if max_len is not None and len(text) > max_len:
+        text = text[:max_len]
+    if field_name == "model" and not text:
+        return "unknown"
+    return text
+
+
+def _sanitize_coverage_tree(value, prefix_re, pricing_overrides_mod, *, field_name=None):
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float in pricing coverage")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, str):
+        if field_name == "command":
+            limit = MAX_COVERAGE_CMD_LEN
+        elif field_name == "model":
+            limit = MAX_COVERAGE_MODEL_LEN
+        elif field_name == "detail":
+            limit = MAX_COVERAGE_DETAIL_LEN
+        else:
+            limit = 240
+        return _sanitize_coverage_string(
+            value,
+            prefix_re,
+            pricing_overrides_mod,
+            max_len=limit,
+            field_name=field_name,
+        )
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_coverage_tree(
+                item, prefix_re, pricing_overrides_mod, field_name=field_name,
+            )
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_coverage_tree(
+                item, prefix_re, pricing_overrides_mod, field_name=key,
+            )
+            for key, item in value.items()
+            if key not in _FORBIDDEN_COVERAGE_PATH_KEYS
+        }
+    return value
+
+
+def _finalize_coverage_payload(
+    report,
+    *,
+    config_mod,
+    pricing_catalog_mod,
+    pricing_overrides_mod,
+):
+    raw_models = list(report.get("models") or ())
+    raw_unpriced = list(report.get("unpriced_models") or ())
+    raw_recs = list(report.get("recommendations") or ())
+
+    bounded = dict(report)
+    bounded["models"] = raw_models[:MAX_COVERAGE_MODELS]
+    bounded["total_model_rows"] = len(raw_models)
+    bounded["models_truncated"] = len(raw_models) > MAX_COVERAGE_MODELS
+    bounded["unpriced_models"] = raw_unpriced[:MAX_COVERAGE_UNPRICED_MODELS]
+    bounded["unpriced_models_truncated"] = len(raw_unpriced) > MAX_COVERAGE_UNPRICED_MODELS
+    bounded["recommendations"] = raw_recs[:MAX_COVERAGE_RECOMMENDATIONS]
+    bounded["recommendations_truncated"] = len(raw_recs) > MAX_COVERAGE_RECOMMENDATIONS
+
+    prefix_re = _build_local_path_prefix_re(
+        config_mod, pricing_catalog_mod, pricing_overrides_mod,
+    )
+    return _sanitize_coverage_tree(bounded, prefix_re, pricing_overrides_mod)
+
+
+def _build_pricing_coverage(
+    *,
+    days,
+    sources_filter,
+    unpriced_only,
+    tz_arg,
+    tz_obj,
+    tz_label,
+    now=None,
+):
+    from . import (
+        config,
+        pricing_catalog,
+        pricing_coverage,
+        pricing_overrides,
+        readers,
+        sources as source_registry,
+    )
+
+    current_now = (now or datetime.now(tz_obj)).astimezone(tz_obj)
+    today = current_now.date()
+    selected = (
+        list(sources_filter)
+        if sources_filter is not None
+        else _resolve_sources(None, source_registry)
+    )
+    records = _read_records_readonly(selected, readers)
+    if tz_arg is not None and records:
+        records = _reindex_records_for_tz(records, tz_obj)
+
+    report = pricing_coverage.collect_coverage(
+        records=records,
+        sources=sources_filter,
+        days=days,
+        demo=False,
+        unpriced_only=unpriced_only,
+        use_cache=False,
+        now=today,
+    )
+    report["timezone"] = tz_label
+    return _finalize_coverage_payload(
+        report,
+        config_mod=config,
+        pricing_catalog_mod=pricing_catalog,
+        pricing_overrides_mod=pricing_overrides,
+    )
+
+
+def _tool_pricing_status(arguments, *, now=None):
+    from . import config, pricing_catalog, sources as source_registry
+
+    _check_unexpected_keys(
+        arguments,
+        ("include_coverage", "days", "sources", "unpriced_only", "timezone"),
+    )
+    include_coverage = arguments.get("include_coverage", False)
+    if not isinstance(include_coverage, bool):
+        raise ToolArgumentError("include_coverage must be a boolean")
+    days = arguments.get("days", DEFAULT_COVERAGE_DAYS)
+    if (
+        isinstance(days, bool)
+        or not isinstance(days, int)
+        or not (MIN_COVERAGE_DAYS <= days <= MAX_COVERAGE_DAYS)
+    ):
+        raise ToolArgumentError(
+            f"days must be an integer between {MIN_COVERAGE_DAYS} and {MAX_COVERAGE_DAYS}"
+        )
+    sources_filter = _validate_sources(arguments.get("sources"), source_registry)
+    unpriced_only = arguments.get("unpriced_only", False)
+    if not isinstance(unpriced_only, bool):
+        raise ToolArgumentError("unpriced_only must be a boolean")
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+
     status = pricing_catalog.status_summary()
     bundled_count = len(pricing_catalog.builtin_reference_names())
     override_count, free_override_count = _user_overrides_counts()
     # Omit local cache path from MCP output to uphold privacy-first guarantees.
-    return {
+    result = {
         "cache_present": bool(status.get("exists")),
         "fetched_at": status.get("updated_at"),
         "sources": list(status.get("sources") or ()),
@@ -1056,6 +1380,17 @@ def _tool_pricing_status(arguments):
         "user_free_overrides_count": free_override_count,
         "offline": bool(status.get("offline")),
     }
+    if include_coverage:
+        result["coverage"] = _build_pricing_coverage(
+            days=days,
+            sources_filter=sources_filter,
+            unpriced_only=unpriced_only,
+            tz_arg=tz_arg,
+            tz_obj=tz_obj,
+            tz_label=tz_label,
+            now=now,
+        )
+    return result
 
 
 def _tool_budget_status(arguments, *, now=None):
@@ -1450,6 +1785,17 @@ def _resource_definitions():
             "mimeType": "application/json",
         },
         {
+            "uri": "tokens://pricing/coverage",
+            "name": "Pricing coverage audit (30 days)",
+            "description": (
+                "Read-only 30-day pricing coverage audit across all 6 tiers "
+                "(override, official, catalog, estimate, free, unpriced), per-source "
+                "coverage, bounded model breakdowns, and sanitized fix recommendations "
+                "(zero network, no local paths)."
+            ),
+            "mimeType": "application/json",
+        },
+        {
             "uri": "tokens://projects/top",
             "name": "Top projects (7 days, anonymized)",
             "description": (
@@ -1541,6 +1887,21 @@ def _resource_pricing_health(*, now=None):
     }
 
 
+def _resource_pricing_coverage(*, now=None):
+    from . import config
+
+    tz_obj, tz_label = _validate_timezone(None, config)
+    return _build_pricing_coverage(
+        days=DEFAULT_COVERAGE_DAYS,
+        sources_filter=None,
+        unpriced_only=False,
+        tz_arg=None,
+        tz_obj=tz_obj,
+        tz_label=tz_label,
+        now=now,
+    )
+
+
 def _resource_projects_top(*, now=None):
     return _tool_project_breakdown(
         {
@@ -1560,6 +1921,7 @@ _RESOURCES = {
     "tokens://budget/status": _resource_budget_status,
     "tokens://models/top": _resource_models_top,
     "tokens://pricing/health": _resource_pricing_health,
+    "tokens://pricing/coverage": _resource_pricing_coverage,
     "tokens://projects/top": _resource_projects_top,
 }
 

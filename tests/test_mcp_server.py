@@ -5,6 +5,7 @@ from tests import _hermetic  # noqa: F401
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -714,7 +715,7 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(len(cl_msgs), 7)
         self.assertEqual(cl_msgs[0]["id"], "utf8-测试")
         self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 9)
-        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 7)
+        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 8)
         today_payload = json.loads(cl_msgs[3]["result"]["contents"][0]["text"])
         self.assertEqual(today_payload["period"], "day")
         self.assertEqual(len(cl_msgs[4]["result"]["prompts"]), 4)
@@ -1006,13 +1007,14 @@ class McpServerUnitTests(unittest.TestCase):
                 "tokens://budget/status",
                 "tokens://models/top",
                 "tokens://pricing/health",
+                "tokens://pricing/coverage",
                 "tokens://projects/top",
             ],
         )
         for res_def in resources:
             self.assertEqual(res_def["mimeType"], "application/json")
 
-        # Read all 7 resources and verify schema + zero leaks.
+        # Read all 8 resources and verify schema + zero leaks.
         payloads = {}
         for idx, uri in enumerate(uris, start=1):
             resp = self._call({
@@ -1080,6 +1082,30 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertNotIn("path", health)
         self.assertNotIn("http://", health_text)
         self.assertNotIn("https://", health_text)
+
+        coverage = payloads["tokens://pricing/coverage"]
+        coverage_text = json.dumps(coverage, ensure_ascii=False, allow_nan=False)
+        self.assertEqual(coverage["schema_version"], 1)
+        self.assertFalse(coverage["demo"])
+        self.assertEqual(coverage["days"], 30)
+        self.assertIsNone(coverage["sources_filter"])
+        self.assertFalse(coverage["unpriced_only"])
+        self.assertTrue(coverage["catalog_cached"])
+        self.assertEqual(coverage["totals"]["tokens"], 1800 + 500 + 1100)
+        self.assertEqual(coverage["totals"]["priced_tokens"], 2900)
+        self.assertEqual(coverage["totals"]["unpriced_tokens"], 500)
+        self.assertEqual(coverage["totals"]["unpriced_model_count"], 1)
+        self.assertEqual(
+            set(coverage["tiers"].keys()),
+            {"override", "official", "catalog", "estimate", "free", "unpriced"},
+        )
+        self.assertFalse(coverage["models_truncated"])
+        self.assertEqual(coverage["total_model_rows"], len(coverage["models"]))
+        self.assertNotIn("path", coverage)
+        self.assertNotIn("cache_path", coverage)
+        self.assertNotIn("config_path", coverage)
+        self.assertNotIn("http://", coverage_text)
+        self.assertNotIn("https://", coverage_text)
 
         projects_top = payloads["tokens://projects/top"]
         projects_top_text = json.dumps(projects_top, ensure_ascii=False)
@@ -2138,6 +2164,8 @@ class McpServerCliSubprocessTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 15, "method": "prompts/list"},
             {"jsonrpc": "2.0", "id": 16, "method": "prompts/get", "params": {"name": "budget-health-check", "arguments": {"lang": "en"}}},
             {"jsonrpc": "2.0", "id": 17, "method": "prompts/get", "params": {"name": "project-spend-breakdown", "arguments": {"lang": "zh"}}},
+            {"jsonrpc": "2.0", "id": 18, "method": "resources/read", "params": {"uri": "tokens://pricing/coverage"}},
+            {"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "tokens_pricing_status", "arguments": {"include_coverage": True, "unpriced_only": True}}},
         ]
         stdin_text = "\n".join(json.dumps(r) for r in requests) + "\n"
         proc = subprocess.run(
@@ -2156,19 +2184,20 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertNotIn(PATH_CANARY, proc.stdout)
 
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["id"] for r in responses], list(range(1, 18)))
+        self.assertEqual([r["id"] for r in responses], list(range(1, 20)))
         self.assertEqual(len(responses[2]["result"]["tools"]), 9)
         self.assertEqual(responses[3]["result"]["structuredContent"]["requests"], 3)
         self.assertEqual(len(responses[4]["result"]["structuredContent"]["buckets"]), 7)
         self.assertTrue(responses[5]["result"]["structuredContent"]["read_only_cache"])
         self.assertIn("bundled_official_model_count", responses[6]["result"]["structuredContent"])
+        self.assertNotIn("coverage", responses[6]["result"]["structuredContent"])
         self.assertNotIn("config_path", responses[7]["result"]["structuredContent"])
         self.assertEqual(responses[8]["result"]["structuredContent"]["period"], "week")
         self.assertFalse(responses[9]["result"]["isError"])
         self.assertEqual(responses[9]["result"]["structuredContent"]["target_model"], "claude-sonnet-4.6")
         self.assertFalse(responses[10]["result"]["isError"])
         self.assertTrue(responses[10]["result"]["structuredContent"]["anonymized"])
-        self.assertEqual(len(responses[11]["result"]["resources"]), 7)
+        self.assertEqual(len(responses[11]["result"]["resources"]), 8)
         health = json.loads(responses[12]["result"]["contents"][0]["text"])
         self.assertNotIn("path", health)
         self.assertEqual(health["user_overrides_count"], 0)
@@ -2181,6 +2210,15 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertEqual(len(responses[14]["result"]["prompts"]), 4)
         self.assertIn("Budget Status", responses[15]["result"]["messages"][0]["content"]["text"])
         self.assertIn("项目花费分布", responses[16]["result"]["messages"][0]["content"]["text"])
+        cov_res = json.loads(responses[17]["result"]["contents"][0]["text"])
+        self.assertEqual(cov_res["days"], 30)
+        self.assertEqual(cov_res["totals"]["unpriced_model_count"], 1)
+        self.assertNotIn(str(self.home), responses[17]["result"]["contents"][0]["text"])
+        self.assertNotIn(str(self.cache), responses[17]["result"]["contents"][0]["text"])
+        self.assertFalse(responses[18]["result"]["isError"])
+        cov_tool = responses[18]["result"]["structuredContent"]["coverage"]
+        self.assertTrue(cov_tool["unpriced_only"])
+        self.assertEqual([row["model"] for row in cov_tool["models"]], ["synthetic-unpriced-alpha"])
 
     def test_tool_source_filter_descriptions_include_ccr(self) -> None:
         tools = mcp_server._tool_definitions()
@@ -2220,7 +2258,7 @@ class McpWave58AnalyticsTests(unittest.TestCase):
 
     def test_surface_counts_unchanged(self) -> None:
         self.assertEqual(len(mcp_server._tool_definitions()), 9)
-        self.assertEqual(len(mcp_server._resource_definitions()), 7)
+        self.assertEqual(len(mcp_server._resource_definitions()), 8)
         self.assertEqual(len(mcp_server._prompt_definitions()), 4)
 
     def test_quota_status_default_unchanged(self) -> None:
@@ -2416,6 +2454,633 @@ class McpWave58AnalyticsTests(unittest.TestCase):
             read_mock.assert_not_called()
         with self.assertRaises(mcp_server.ToolArgumentError):
             mcp_server._tool_period_diff({"include_cache_roi": True}, now=now)
+
+
+class McpWave67PricingCoverageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        self.cache = self.root / "cache"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.cache.mkdir(parents=True, exist_ok=True)
+        self.now_dt = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        _write_pricing_cache(self.cache, self.now_dt)
+
+        self._patches = [
+            mock.patch.object(config, "HOME", str(self.home)),
+            mock.patch.object(config, "CACHE_DIR", str(self.cache)),
+            mock.patch.dict(os.environ, {"TOKENS_PRICING_OVERRIDES_FILE": ""}, clear=False),
+            mock.patch("urllib.request.urlopen", side_effect=AssertionError("network forbidden")),
+            mock.patch("subprocess.run", side_effect=AssertionError("subprocess forbidden")),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+
+    def tearDown(self) -> None:
+        for patcher in reversed(self._patches):
+            patcher.stop()
+        self._tmp.cleanup()
+
+    def _call_rpc(self, payload: dict, *, err_stream: io.StringIO | None = None) -> dict:
+        resp = mcp_server.handle_message(
+            json.dumps(payload, ensure_ascii=False),
+            err_stream=err_stream,
+        )
+        self.assertIsNotNone(resp)
+        encoded = json.dumps(resp, ensure_ascii=False, allow_nan=False)
+        return json.loads(encoded)
+
+    @staticmethod
+    def _make_record(
+        *,
+        source: str,
+        model: str,
+        day: str,
+        ts: str | None = None,
+        inp: int = 600,
+        out: int = 400,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        thoughts: int = 0,
+        zen_free: bool = False,
+        hydrogen_reference: bool = False,
+    ) -> dict:
+        from tokens_cli import readers
+
+        parts = [inp, out, cache_read, cache_write, thoughts]
+        rec: dict = {
+            "source": source,
+            "date": day,
+            "ts": ts or f"{day}T12:00:00Z",
+            "model": model,
+            "input": inp,
+            "output": out,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+            "total": sum(parts),
+            "billing": {
+                "v": readers.BILLING_SCHEMA,
+                "present": {},
+                "raw": {},
+                "parts": parts,
+                "uncertain": False,
+                "reasons": [],
+            },
+        }
+        if zen_free:
+            rec["zen_free"] = True
+        if hydrogen_reference:
+            rec["hydrogen_reference"] = True
+        return rec
+
+    def test_pricing_status_schema_and_surface_invariants(self) -> None:
+        tools = mcp_server._tool_definitions()
+        self.assertEqual(len(tools), 9)
+        tool = next(t for t in tools if t["name"] == "tokens_pricing_status")
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["type"], "object")
+        self.assertFalse(schema["additionalProperties"])
+        props = schema["properties"]
+        self.assertEqual(
+            set(props.keys()),
+            {"include_coverage", "days", "sources", "unpriced_only", "timezone"},
+        )
+        self.assertEqual(props["include_coverage"]["type"], "boolean")
+        self.assertFalse(props["include_coverage"]["default"])
+        self.assertEqual(props["days"]["type"], "integer")
+        self.assertEqual(props["days"]["minimum"], 1)
+        self.assertEqual(props["days"]["maximum"], 3650)
+        self.assertEqual(props["days"]["default"], 30)
+        self.assertEqual(props["sources"]["type"], "array")
+        self.assertEqual(props["sources"]["maxItems"], 9)
+        self.assertEqual(
+            props["sources"]["items"]["enum"],
+            ["claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen", "ccr"],
+        )
+        self.assertEqual(props["unpriced_only"]["type"], "boolean")
+        self.assertFalse(props["unpriced_only"]["default"])
+        self.assertEqual(props["timezone"]["type"], "string")
+
+        resources = mcp_server._resource_definitions()
+        self.assertEqual(len(resources), 8)
+        uris = [r["uri"] for r in resources]
+        self.assertEqual(
+            uris.index("tokens://pricing/coverage"),
+            uris.index("tokens://pricing/health") + 1,
+        )
+        cov_def = next(r for r in resources if r["uri"] == "tokens://pricing/coverage")
+        self.assertEqual(cov_def["mimeType"], "application/json")
+        self.assertEqual(len(mcp_server._prompt_definitions()), 4)
+
+    def test_default_and_include_coverage_false_zero_log_io_and_backwards_compat(self) -> None:
+        from tokens_cli import pricing_coverage
+
+        before = _snapshot_dir(self.cache)
+        expected_keys = {
+            "cache_present",
+            "fetched_at",
+            "sources",
+            "total_cached_models",
+            "bundled_official_model_count",
+            "user_overrides_count",
+            "user_free_overrides_count",
+            "offline",
+        }
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")), \
+                mock.patch("tokens_cli.sources.detect", side_effect=AssertionError("must not scan sources")), \
+                mock.patch.object(
+                    pricing_coverage,
+                    "collect_coverage",
+                    side_effect=AssertionError("must not run coverage"),
+                ):
+            res_default = mcp_server._tool_pricing_status({}, now=self.now_dt)
+            res_false = mcp_server._tool_pricing_status(
+                {
+                    "include_coverage": False,
+                    "days": 14,
+                    "sources": ["claude", "ccr"],
+                    "unpriced_only": True,
+                    "timezone": "UTC",
+                },
+                now=self.now_dt,
+            )
+
+        self.assertEqual(set(res_default.keys()), expected_keys)
+        self.assertEqual(res_default, res_false)
+        self.assertNotIn("coverage", res_default)
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_include_coverage_six_tiers_days_sources_ccr_and_unpriced_only(self) -> None:
+        from tokens_cli import pricing_overrides
+
+        pricing_overrides.set_override(
+            "custom-override-paid",
+            input_rate="2.0",
+            output_rate="8.0",
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        pricing_catalog.save_catalog(
+            {
+                "schema": pricing_catalog.CATALOG_SCHEMA,
+                "updated_at": "2026-12-24T00:00:00Z",
+                "sources": ["litellm"],
+                "prices": {
+                    "anthropic/claude-catalog-x": {
+                        "vendor": "anthropic",
+                        "rates": ["2", "8", "0.2", "2.5", ""],
+                        "catalog": "litellm",
+                        "catalog_label": "LiteLLM",
+                        "date": "2026-12-24",
+                        "tier": "Catalog rate (LiteLLM)",
+                    },
+                },
+            },
+            cache_dir=str(self.cache),
+        )
+        before = _snapshot_dir(self.cache)
+
+        records = [
+            self._make_record(source="claude", model="custom-override-paid", day="2026-12-24", inp=600, out=400),
+            self._make_record(source="codex", model="gpt-5.3-codex", day="2026-12-24", inp=700, out=400),
+            self._make_record(source="ccr", model="anthropic/claude-catalog-x", day="2026-12-23", inp=500, out=400),
+            self._make_record(
+                source="antigravity",
+                model="gemini-4-hydrogen-tiered-high",
+                day="2026-12-23",
+                inp=500,
+                out=300,
+                hydrogen_reference=True,
+            ),
+            self._make_record(
+                source="opencode",
+                model="deepseek-v4.1-flash-free",
+                day="2026-12-22",
+                inp=400,
+                out=300,
+                zen_free=True,
+            ),
+            self._make_record(source="claude", model="mystery-unpriced-v9", day="2026-12-22", inp=300, out=200),
+            # 40 days ago: excluded at days=30, included at days=60.
+            self._make_record(source="claude", model="old-unpriced-40d", day="2026-11-14", inp=900, out=100),
+        ]
+        all_detected = list(source_registry.SOURCES)
+
+        with mock.patch("tokens_cli.sources.detect", return_value=(all_detected, [])), \
+                mock.patch("tokens_cli.readers.read_all", return_value=records) as read_mock:
+            full = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "timezone": "UTC"},
+                now=self.now_dt,
+            )
+            self.assertEqual(read_mock.call_args.kwargs.get("use_cache"), False)
+
+            wide = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "days": 60, "timezone": "UTC"},
+                now=self.now_dt,
+            )
+            filtered = mcp_server._tool_pricing_status(
+                {
+                    "include_coverage": True,
+                    "sources": ["ccr", "claude", "ccr"],
+                    "timezone": "UTC",
+                },
+                now=self.now_dt,
+            )
+            unpriced_only = mcp_server._tool_pricing_status(
+                {
+                    "include_coverage": True,
+                    "unpriced_only": True,
+                    "timezone": "UTC",
+                },
+                now=self.now_dt,
+            )
+
+        # Strict JSON serialization without NaN/Inf.
+        for payload in (full, wide, filtered, unpriced_only):
+            raw_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            self.assertNotIn(str(self.home), raw_json)
+            self.assertNotIn(str(self.cache), raw_json)
+
+        cov = full["coverage"]
+        self.assertEqual(cov["days"], 30)
+        self.assertEqual(cov["since"], "2026-11-25")
+        self.assertEqual(cov["until"], "2026-12-24")
+        self.assertEqual(cov["timezone"], "UTC")
+        self.assertFalse(cov["demo"])
+        self.assertFalse(cov["unpriced_only"])
+        self.assertEqual(cov["totals"]["tokens"], 5000)
+        self.assertEqual(cov["totals"]["priced_tokens"], 4500)
+        self.assertEqual(cov["totals"]["unpriced_tokens"], 500)
+        self.assertEqual(cov["totals"]["unpriced_model_count"], 1)
+        self.assertEqual(cov["tiers"]["override"]["tokens"], 1000)
+        self.assertEqual(cov["tiers"]["official"]["tokens"], 1100)
+        self.assertEqual(cov["tiers"]["catalog"]["tokens"], 900)
+        self.assertEqual(cov["tiers"]["estimate"]["tokens"], 800)
+        self.assertEqual(cov["tiers"]["free"]["tokens"], 700)
+        self.assertEqual(cov["tiers"]["unpriced"]["tokens"], 500)
+        self.assertEqual(
+            sum(cov["tiers"][t]["tokens"] for t in cov["tiers"]),
+            cov["totals"]["tokens"],
+        )
+        self.assertEqual(cov["total_model_rows"], 6)
+        self.assertFalse(cov["models_truncated"])
+        self.assertFalse(cov["unpriced_models_truncated"])
+        self.assertFalse(cov["recommendations_truncated"])
+        self.assertTrue(any(r.get("model") == "mystery-unpriced-v9" for r in cov["recommendations"]))
+
+        # days=60 includes the 40d-old record.
+        self.assertEqual(wide["coverage"]["totals"]["tokens"], 6000)
+        self.assertEqual(wide["coverage"]["totals"]["unpriced_model_count"], 2)
+
+        # sources deduplicates while preserving order and includes ccr.
+        fcov = filtered["coverage"]
+        self.assertEqual(fcov["sources_filter"], ["ccr", "claude"])
+        self.assertEqual(fcov["totals"]["tokens"], 1000 + 900 + 500)
+        self.assertEqual(fcov["tiers"]["catalog"]["tokens"], 900)
+        self.assertEqual(fcov["tiers"]["override"]["tokens"], 1000)
+        self.assertEqual(fcov["tiers"]["unpriced"]["tokens"], 500)
+        self.assertEqual(fcov["tiers"]["official"]["tokens"], 0)
+        self.assertEqual({row["source"] for row in fcov["sources"]}, {"ccr", "claude"})
+
+        # unpriced_only restricts coverage.models to unpriced rows while preserving full totals/tiers/sources/recs.
+        ucov = unpriced_only["coverage"]
+        self.assertTrue(ucov["unpriced_only"])
+        self.assertEqual([row["model"] for row in ucov["models"]], ["mystery-unpriced-v9"])
+        self.assertTrue(all(row["tier"] == "unpriced" for row in ucov["models"]))
+        self.assertEqual(ucov["total_model_rows"], 1)
+        self.assertEqual(ucov["totals"], cov["totals"])
+        self.assertEqual(ucov["tiers"], cov["tiers"])
+        self.assertEqual(ucov["sources"], cov["sources"])
+        self.assertEqual(ucov["unpriced_models"], cov["unpriced_models"])
+        self.assertEqual(ucov["recommendations"], cov["recommendations"])
+
+        # Zero file writes.
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_coverage_timezone_boundary_and_fixed_offset_tz(self) -> None:
+        boundary_records = [
+            self._make_record(
+                source="claude",
+                model="claude-sonnet-4.6",
+                day="2026-12-23",
+                ts="2026-12-23T18:00:00Z",  # 2026-12-23 UTC, 2026-12-24 02:00 Asia/Shanghai
+                inp=200,
+                out=100,
+            ),
+        ]
+        probe_now = datetime(2026, 12, 24, 0, 30, tzinfo=timezone.utc)
+        orig_tz_env = os.environ.get("TZ")
+
+        with mock.patch("tokens_cli.readers.read_all", return_value=boundary_records):
+            utc_res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "days": 1, "sources": ["claude"], "timezone": "UTC"},
+                now=probe_now,
+            )
+            sh_res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "days": 1, "sources": ["claude"], "timezone": "Asia/Shanghai"},
+                now=probe_now,
+            )
+
+        self.assertEqual(utc_res["coverage"]["timezone"], "UTC")
+        self.assertEqual(utc_res["coverage"]["since"], "2026-12-24")
+        self.assertEqual(utc_res["coverage"]["until"], "2026-12-24")
+        self.assertEqual(utc_res["coverage"]["totals"]["calls"], 0)
+
+        self.assertEqual(sh_res["coverage"]["timezone"], "Asia/Shanghai")
+        self.assertEqual(sh_res["coverage"]["since"], "2026-12-24")
+        self.assertEqual(sh_res["coverage"]["until"], "2026-12-24")
+        self.assertEqual(sh_res["coverage"]["totals"]["calls"], 1)
+        self.assertEqual(sh_res["coverage"]["totals"]["tokens"], 300)
+        self.assertEqual(os.environ.get("TZ"), orig_tz_env)
+
+        # Fixed-offset config.TZ must work cleanly when timezone arg is omitted.
+        with mock.patch.object(config, "TZ", timezone(timedelta(hours=8))), \
+                mock.patch("tokens_cli.readers.read_all", return_value=boundary_records):
+            fixed_res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "days": 7, "sources": ["claude"]},
+                now=probe_now,
+            )
+        self.assertEqual(fixed_res["coverage"]["totals"]["calls"], 1)
+
+    def test_coverage_truncation_bounds_protect_llm_context(self) -> None:
+        from tokens_cli import pricing_coverage
+
+        # 30 priced (via official claude-sonnet-4.6 split across sources/overrides? Use 30 overrides + 35 unpriced).
+        from tokens_cli import pricing_overrides
+
+        for idx in range(30):
+            pricing_overrides.set_override(
+                f"paid-model-{idx:02d}",
+                input_rate="1.0",
+                output_rate="2.0",
+                cache_dir=str(self.cache),
+                now=self.now_dt,
+            )
+        records = [
+            self._make_record(source="claude", model=f"paid-model-{idx:02d}", day="2026-12-24", inp=100 + idx, out=50)
+            for idx in range(30)
+        ] + [
+            self._make_record(source="claude", model=f"unpriced-model-{idx:02d}", day="2026-12-24", inp=200 + idx, out=50)
+            for idx in range(35)
+        ]
+
+        with mock.patch("tokens_cli.readers.read_all", return_value=records):
+            full = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "timezone": "UTC"},
+                now=self.now_dt,
+            )
+            unpriced = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "unpriced_only": True, "timezone": "UTC"},
+                now=self.now_dt,
+            )
+
+        cov = full["coverage"]
+        self.assertEqual(len(cov["models"]), mcp_server.MAX_COVERAGE_MODELS)
+        self.assertEqual(cov["total_model_rows"], 65)
+        self.assertTrue(cov["models_truncated"])
+        self.assertEqual(len(cov["unpriced_models"]), mcp_server.MAX_COVERAGE_UNPRICED_MODELS)
+        self.assertTrue(cov["unpriced_models_truncated"])
+        self.assertEqual(cov["totals"]["model_count"], 65)
+        self.assertEqual(cov["totals"]["unpriced_model_count"], 35)
+        self.assertLessEqual(len(cov["recommendations"]), mcp_server.MAX_COVERAGE_RECOMMENDATIONS)
+
+        ucov = unpriced["coverage"]
+        self.assertEqual(len(ucov["models"]), 35)
+        self.assertEqual(ucov["total_model_rows"], 35)
+        self.assertFalse(ucov["models_truncated"])
+        self.assertEqual(len(ucov["unpriced_models"]), mcp_server.MAX_COVERAGE_UNPRICED_MODELS)
+        self.assertTrue(ucov["unpriced_models_truncated"])
+
+        # Also verify recommendations truncation when > MAX_COVERAGE_RECOMMENDATIONS.
+        fake_report = pricing_coverage.collect_coverage(
+            records=[], sources=["claude"], days=30, now=self.now_dt.date(),
+        )
+        fake_report["recommendations"] = [
+            {
+                "kind": "search_catalog",
+                "model": f"m-{i}",
+                "reason": "unknown_model",
+                "missing_parts": [],
+                "command": f"tokens pricing search m-{i}",
+            }
+            for i in range(25)
+        ]
+        with mock.patch("tokens_cli.readers.read_all", return_value=[]), \
+                mock.patch.object(pricing_coverage, "collect_coverage", return_value=fake_report):
+            rec_capped = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "timezone": "UTC"},
+                now=self.now_dt,
+            )
+        self.assertEqual(len(rec_capped["coverage"]["recommendations"]), mcp_server.MAX_COVERAGE_RECOMMENDATIONS)
+        self.assertTrue(rec_capped["coverage"]["recommendations_truncated"])
+
+    def test_coverage_path_hygiene_forbidden_keys_and_numeric_safety(self) -> None:
+        from tokens_cli import pricing_coverage
+
+        dirty_records = [
+            self._make_record(source="claude", model=f"{self.home}/secret/local.gguf", day="2026-12-24", inp=500, out=100),
+            self._make_record(source="claude", model=f"custom:{self.cache}/pricing-catalog-v1.json", day="2026-12-24", inp=400, out=100),
+            self._make_record(source="claude", model="/Users/alice/private/model", day="2026-12-24", inp=300, out=100),
+            self._make_record(source="claude", model="/home/bob/weights/llama", day="2026-12-24", inp=250, out=100),
+            self._make_record(source="claude", model=r"C:\Users\carol\models\qwen.bin", day="2026-12-24", inp=200, out=100),
+            self._make_record(source="claude", model="x/Us\u200bers/dave/smuggled", day="2026-12-24", inp=150, out=100),
+            self._make_record(source="claude", model="dirty\r\n\x00\u202e" + ("m" * 220), day="2026-12-24", inp=100, out=100),
+        ]
+        with mock.patch("tokens_cli.readers.read_all", return_value=dirty_records):
+            res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "timezone": "UTC"},
+                now=self.now_dt,
+            )
+
+        cov = res["coverage"]
+        serialized = json.dumps(cov, ensure_ascii=False, allow_nan=False)
+        for forbidden in (
+            str(self.home),
+            str(self.cache),
+            "/Users/",
+            "/home/",
+            "C:\\Users\\",
+            "alice",
+            "bob",
+            "carol",
+            "dave",
+            "\x00",
+            "\r",
+            "\n",
+            "\u202e",
+            "\u200b",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        for row in cov["models"]:
+            self.assertLessEqual(len(row["model"]), mcp_server.MAX_COVERAGE_MODEL_LEN)
+
+        # Negative zero normalization (-0.0 -> 0.0) and forbidden path key stripping.
+        fake_neg_zero = pricing_coverage.collect_coverage(
+            records=[], sources=["claude"], days=30, now=self.now_dt.date(),
+        )
+        fake_neg_zero["totals"]["priced_ratio"] = -0.0
+        fake_neg_zero["tiers"]["override"]["token_ratio"] = -0.0
+        fake_neg_zero["cache_path"] = str(self.cache)
+        fake_neg_zero["config_path"] = str(self.home)
+        fake_neg_zero["path"] = "/Users/alice/secret"
+        with mock.patch("tokens_cli.readers.read_all", return_value=[]), \
+                mock.patch.object(pricing_coverage, "collect_coverage", return_value=fake_neg_zero):
+            norm_res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "timezone": "UTC"},
+                now=self.now_dt,
+            )
+        ncov = norm_res["coverage"]
+        self.assertEqual(math.copysign(1.0, ncov["totals"]["priced_ratio"]), 1.0)
+        self.assertEqual(math.copysign(1.0, ncov["tiers"]["override"]["token_ratio"]), 1.0)
+        self.assertNotIn("-0.0", json.dumps(ncov, allow_nan=False))
+        self.assertNotIn("cache_path", ncov)
+        self.assertNotIn("config_path", ncov)
+        self.assertNotIn("path", ncov)
+
+        # Non-finite float rejected cleanly (never emits NaN).
+        fake_nan = pricing_coverage.collect_coverage(
+            records=[], sources=["claude"], days=30, now=self.now_dt.date(),
+        )
+        fake_nan["totals"]["priced_ratio"] = float("nan")
+        with mock.patch("tokens_cli.readers.read_all", return_value=[]), \
+                mock.patch.object(pricing_coverage, "collect_coverage", return_value=fake_nan):
+            err_buf = io.StringIO()
+            nan_resp = self._call_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "tokens_pricing_status", "arguments": {"include_coverage": True, "sources": ["claude"]}},
+                },
+                err_stream=err_buf,
+            )
+        self.assertEqual(nan_resp["error"]["code"], mcp_server.INTERNAL_ERROR)
+
+    def test_fail_fast_validation_before_any_disk_io(self) -> None:
+        from tokens_cli import pricing_coverage, pricing_overrides
+
+        sentinel = "SENTINEL_UNSAFE_COV_8877"
+        bad_cases = [
+            {"include_coverage": "yes"},
+            {"include_coverage": 1},
+            {"include_coverage": None},
+            {"days": True},
+            {"days": False},
+            {"days": 0},
+            {"days": -5},
+            {"days": 3651},
+            {"days": "30"},
+            {"days": 7.5},
+            {"days": None},
+            {"include_coverage": False, "days": 0},
+            {"include_coverage": False, "days": True},
+            {"include_coverage": False, "days": 3651},
+            {"sources": "claude"},
+            {"sources": 123},
+            {"sources": [123]},
+            {"sources": [None]},
+            {"sources": [""]},
+            {"sources": ["   "]},
+            {"sources": [f"bogus-{sentinel}"]},
+            {"sources": ["claude"] * 10},
+            {"include_coverage": False, "sources": ["bogus"]},
+            {"unpriced_only": 1},
+            {"unpriced_only": "true"},
+            {"unpriced_only": None},
+            {"timezone": ""},
+            {"timezone": "   "},
+            {"timezone": 123},
+            {"timezone": True},
+            {"timezone": f"Mars/{sentinel}"},
+            {"include_coverage": False, "timezone": "Mars/Olympus"},
+            {f"extra_{sentinel}": 1},
+        ]
+
+        with mock.patch.object(pricing_catalog, "status_summary") as status_mock, \
+                mock.patch.object(pricing_overrides, "load_overrides") as ov_mock, \
+                mock.patch("tokens_cli.sources.detect") as detect_mock, \
+                mock.patch("tokens_cli.readers.read_all") as read_mock, \
+                mock.patch.object(pricing_coverage, "collect_coverage") as cov_mock:
+            for args in bad_cases:
+                with self.subTest(args=args):
+                    with self.assertRaises(mcp_server.ToolArgumentError):
+                        mcp_server._tool_pricing_status(args, now=self.now_dt)
+                    rpc = self._call_rpc({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "tokens_pricing_status", "arguments": args},
+                    })
+                    self.assertTrue(rpc["result"]["isError"], args)
+                    err_text = rpc["result"]["content"][0]["text"]
+                    self.assertNotIn(sentinel, err_text)
+                    self.assertNotIn(str(self.home), err_text)
+                    self.assertNotIn(str(self.cache), err_text)
+            status_mock.assert_not_called()
+            ov_mock.assert_not_called()
+            detect_mock.assert_not_called()
+            read_mock.assert_not_called()
+            cov_mock.assert_not_called()
+
+    def test_collection_incomplete_error_graceful_rpc_response(self) -> None:
+        from tokens_cli import readers
+
+        claude_source = next(s for s in source_registry.SOURCES if s.name == "claude")
+        with mock.patch("tokens_cli.sources.detect", return_value=([claude_source], [])), \
+                mock.patch(
+                    "tokens_cli.readers.read_all",
+                    side_effect=readers.CollectionIncompleteError("claude", "unsafe_file"),
+                ):
+            tool_err = io.StringIO()
+            tool_resp = self._call_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {"name": "tokens_pricing_status", "arguments": {"include_coverage": True}},
+                },
+                err_stream=tool_err,
+            )
+            res_err = io.StringIO()
+            res_resp = self._call_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 202,
+                    "method": "resources/read",
+                    "params": {"uri": "tokens://pricing/coverage"},
+                },
+                err_stream=res_err,
+            )
+
+        for resp, err_buf in ((tool_resp, tool_err), (res_resp, res_err)):
+            self.assertEqual(resp["error"]["code"], mcp_server.INTERNAL_ERROR)
+            self.assertEqual(resp["error"]["message"], "Internal error (CollectionIncompleteError)")
+            self.assertNotIn("Traceback", resp["error"]["message"])
+            self.assertNotIn(str(self.home), resp["error"]["message"])
+            self.assertNotIn(str(self.cache), resp["error"]["message"])
+            self.assertIn("CollectionIncompleteError", err_buf.getvalue())
+            self.assertNotIn(str(self.home), err_buf.getvalue())
+
+    def test_pricing_coverage_resource_parity_and_readonly(self) -> None:
+        before = _snapshot_dir(self.cache)
+        records = [
+            self._make_record(source="claude", model="claude-sonnet-4.6", day="2026-12-24", inp=1000, out=500),
+            self._make_record(source="ccr", model="synthetic-unpriced-ccr", day="2026-12-23", inp=300, out=200),
+        ]
+        all_detected = list(source_registry.SOURCES)
+        with mock.patch("tokens_cli.sources.detect", return_value=(all_detected, [])), \
+                mock.patch("tokens_cli.readers.read_all", return_value=records) as read_mock:
+            res_payload = mcp_server._resource_pricing_coverage(now=self.now_dt)
+            tool_payload = mcp_server._tool_pricing_status({"include_coverage": True}, now=self.now_dt)
+            self.assertEqual(read_mock.call_args.kwargs.get("use_cache"), False)
+
+        self.assertEqual(res_payload, tool_payload["coverage"])
+        self.assertEqual(res_payload["days"], 30)
+        self.assertEqual(res_payload["totals"]["tokens"], 2000)
+        self.assertEqual(res_payload["totals"]["priced_tokens"], 1500)
+        self.assertEqual(res_payload["totals"]["unpriced_tokens"], 500)
+        self.assertEqual(before, _snapshot_dir(self.cache))
 
 
 if __name__ == "__main__":
