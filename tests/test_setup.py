@@ -336,7 +336,7 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
         for target in (
             "claude-statusline", "starship", "tmux",
             "mcp-claude", "mcp-cursor", "mcp-codex", "mcp-gemini", "mcp-windsurf",
-            "mcp-claude-desktop", "mcp-opencode", "mcp-cline", "mcp-roo",
+            "mcp-claude-desktop", "mcp-opencode", "mcp-cline", "mcp-roo", "mcp-antigravity",
             "swiftbar", "raycast", "sketchybar", "waybar",
         ):
             self.assertIn(target, out_en)
@@ -348,7 +348,7 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
         for target in (
             "claude-statusline", "starship", "tmux",
             "mcp-claude", "mcp-cursor", "mcp-codex", "mcp-gemini", "mcp-windsurf",
-            "mcp-claude-desktop", "mcp-opencode", "mcp-cline", "mcp-roo",
+            "mcp-claude-desktop", "mcp-opencode", "mcp-cline", "mcp-roo", "mcp-antigravity",
             "swiftbar", "raycast", "sketchybar", "waybar",
         ):
             self.assertIn(target, out_zh)
@@ -462,6 +462,7 @@ def _subprocess_env(fake_home, extra=None):
     env.pop("CODEX_HOME", None)
     env.pop("TOKENS_GEMINI_SETTINGS", None)
     env.pop("TOKENS_WINDSURF_MCP_CONFIG", None)
+    env.pop("TOKENS_ANTIGRAVITY_MCP_CONFIG", None)
     env.pop("TOKENS_SWIFTBAR_DIR", None)
     env.pop("TOKENS_RAYCAST_DIR", None)
     env.pop("TOKENS_SKETCHYBAR_DIR", None)
@@ -2876,6 +2877,7 @@ class SetupStatusTests(unittest.TestCase):
         ("mcp-opencode", "mcp"),
         ("mcp-cline", "mcp"),
         ("mcp-roo", "mcp"),
+        ("mcp-antigravity", "mcp"),
     )
     ENV_KEYS = (
         "CLAUDE_CONFIG_DIR",
@@ -2892,6 +2894,7 @@ class SetupStatusTests(unittest.TestCase):
         "OPENCODE_CONFIG_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "ROO_MCP_SETTINGS_PATH",
+        "TOKENS_ANTIGRAVITY_MCP_CONFIG",
         "APPDATA",
         "TOKENS_SWIFTBAR_DIR",
         "TOKENS_RAYCAST_DIR",
@@ -2938,7 +2941,7 @@ class SetupStatusTests(unittest.TestCase):
     def _state_map(self, payload: dict) -> dict[str, dict]:
         return {item["target"]: item for item in payload["targets"]}
 
-    def test_status_empty_home_reports_all_16_not_detected_and_schema(self) -> None:
+    def test_status_empty_home_reports_all_17_not_detected_and_schema(self) -> None:
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         self.assertEqual("", stderr)
@@ -2948,11 +2951,11 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual("setup status", payload["command"])
         self.assertEqual(
             {
-                "total": 16,
+                "total": 17,
                 "configured": 0,
                 "available": 0,
                 "conflict": 0,
-                "not_detected": 16,
+                "not_detected": 17,
             },
             payload["summary"],
         )
@@ -2969,7 +2972,7 @@ class SetupStatusTests(unittest.TestCase):
             self.assertIsNone(item["recommended_command"])
         self.assertEqual([], list(self.fake_home.iterdir()))
 
-    def test_status_all_16_targets_configured_available_and_conflict(self) -> None:
+    def test_status_all_17_targets_configured_available_and_conflict(self) -> None:
         # 1. Host dirs / empty config files make targets available.
         (self.fake_home / ".claude").mkdir(parents=True)
         (self.fake_home / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
@@ -2989,11 +2992,12 @@ class SetupStatusTests(unittest.TestCase):
         Path(setup_cli.opencode_mcp_config_path()).parent.mkdir(parents=True)
         Path(setup_cli.cline_mcp_config_path()).parent.parent.mkdir(parents=True)
         Path(setup_cli.roo_mcp_config_path()).parent.parent.mkdir(parents=True)
+        (self.fake_home / ".gemini" / "antigravity").mkdir(parents=True)
 
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         payload = json.loads(stdout)
-        self.assertEqual(16, payload["summary"]["available"])
+        self.assertEqual(17, payload["summary"]["available"])
         for item in payload["targets"]:
             self.assertEqual("available", item["state"], item["target"])
             self.assertEqual(
@@ -3001,7 +3005,7 @@ class SetupStatusTests(unittest.TestCase):
                 item["recommended_command"],
             )
 
-        # 2. Configure all 16 targets using the real setup helpers.
+        # 2. Configure all 17 targets using the real setup helpers.
         for fn in (
             setup_cli.plan_claude_statusline,
             setup_cli.plan_starship,
@@ -3019,6 +3023,7 @@ class SetupStatusTests(unittest.TestCase):
             setup_cli.plan_mcp_opencode,
             setup_cli.plan_mcp_cline,
             setup_cli.plan_mcp_roo,
+            setup_cli.plan_mcp_antigravity,
         ):
             code, res = fn()
             self.assertEqual(0, code, res)
@@ -3026,7 +3031,7 @@ class SetupStatusTests(unittest.TestCase):
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         payload = json.loads(stdout)
-        self.assertEqual(16, payload["summary"]["configured"])
+        self.assertEqual(17, payload["summary"]["configured"])
         for item in payload["targets"]:
             self.assertEqual("configured", item["state"], item["target"])
             self.assertEqual(
@@ -3034,7 +3039,7 @@ class SetupStatusTests(unittest.TestCase):
                 item["recommended_command"],
             )
 
-        # 3. Conflict states across all 16 targets.
+        # 3. Conflict states across all 17 targets.
         (self.fake_home / ".claude" / "settings.json").write_text(
             json.dumps({"statusLine": {"type": "command", "command": "other-tool"}}),
             encoding="utf-8",
@@ -3073,6 +3078,7 @@ class SetupStatusTests(unittest.TestCase):
             Path(setup_cli.claude_desktop_mcp_config_path()),
             Path(setup_cli.cline_mcp_config_path()),
             Path(setup_cli.roo_mcp_config_path()),
+            self.fake_home / ".gemini" / "config" / "mcp_config.json",
         ):
             mcp_path.parent.mkdir(parents=True, exist_ok=True)
             mcp_path.write_text(
@@ -3105,7 +3111,7 @@ class SetupStatusTests(unittest.TestCase):
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         payload = json.loads(stdout)
-        self.assertEqual(16, payload["summary"]["conflict"])
+        self.assertEqual(17, payload["summary"]["conflict"])
         for item in payload["targets"]:
             self.assertEqual("conflict", item["state"], item["target"])
             self.assertEqual(
@@ -3154,7 +3160,7 @@ class SetupStatusTests(unittest.TestCase):
             states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
             for target in (
                 "sketchybar", "waybar", "mcp-claude-desktop",
-                "mcp-opencode", "mcp-cline", "mcp-roo",
+                "mcp-opencode", "mcp-cline", "mcp-roo", "mcp-antigravity",
             ):
                 self.assertEqual("not_detected", states[target]["state"], target)
 
@@ -3173,6 +3179,7 @@ class SetupStatusTests(unittest.TestCase):
             "OPENCODE_CONFIG_DIR": str(override_root / "opencode"),
             "CLINE_MCP_SETTINGS_PATH": str(override_root / "cline_mcp_settings.json"),
             "ROO_MCP_SETTINGS_PATH": str(override_root / "roo_mcp_settings.json"),
+            "TOKENS_ANTIGRAVITY_MCP_CONFIG": str(override_root / "antigravity_mcp_config.json"),
             "TOKENS_SWIFTBAR_DIR": str(override_root / "swiftbar"),
             "TOKENS_RAYCAST_DIR": str(override_root / "raycast"),
             "TOKENS_SKETCHYBAR_DIR": str(override_root / "sketchybar"),
@@ -3297,13 +3304,13 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(0, rc_en)
         self.assertIn("Status bars & menus", out_en)
         self.assertIn("MCP clients", out_en)
-        self.assertIn("Summary: 16 targets", out_en)
+        self.assertIn("Summary: 17 targets", out_en)
 
         rc_zh, out_zh, _ = self._run_cli(["setup", "list", "--lang", "zh"])
         self.assertEqual(0, rc_zh)
         self.assertIn("状态栏与菜单", out_zh)
         self.assertIn("MCP 客户端", out_zh)
-        self.assertIn("汇总：共 16 项", out_zh)
+        self.assertIn("汇总：共 17 项", out_zh)
 
         with mock.patch.dict(os.environ, {"TOKENS_LANG": "zh"}):
             rc_env, out_env, _ = self._run_cli(["setup", "status"])
@@ -3376,7 +3383,7 @@ class SetupStatusTests(unittest.TestCase):
         rc_mcp, out_mcp, err_mcp = self._run_cli(["setup", "status", "--category", "mcp", "--json"])
         self.assertEqual(0, rc_mcp, err_mcp)
         p_mcp = json.loads(out_mcp)
-        self.assertEqual(9, p_mcp["summary"]["total"])
+        self.assertEqual(10, p_mcp["summary"]["total"])
         self.assertEqual(
             [t["target"] for t in p_mcp["targets"]],
             [t for t, cat in self.EXPECTED_TARGETS if cat == "mcp"],
@@ -3396,7 +3403,7 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(0, rc_txt)
         self.assertIn("MCP clients", out_txt)
         self.assertNotIn("Status bars & menus", out_txt)
-        self.assertIn("Summary: 9 targets", out_txt)
+        self.assertIn("Summary: 10 targets", out_txt)
 
         rc_zh, out_zh, _ = self._run_cli(["setup", "status", "--category", "statusbar", "--lang", "zh"])
         self.assertEqual(0, rc_zh)
@@ -3444,7 +3451,7 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, (proc.stderr or "") + (proc.stdout or ""))
         payload = json.loads(proc.stdout)
         self.assertEqual(1, payload["schema"])
-        self.assertEqual(16, payload["summary"]["total"])
+        self.assertEqual(17, payload["summary"]["total"])
 
     def test_status_fix_hints_json_and_text_bilingual(self) -> None:
         # 1. Empty home: all not_detected -> empty next_commands and ready message.
@@ -5070,7 +5077,7 @@ class SetupDoctorTests(unittest.TestCase):
         self.assertEqual("", err)
         self.assertEqual(1, len(out.splitlines()), repr(out))
         self.assertIn("OK", out)
-        self.assertIn("16 targets", out)
+        self.assertIn("17 targets", out)
 
         rc_zh, out_zh, err_zh = self._run_cli(["setup", "doctor", "--lang", "zh"])
         self.assertEqual(0, rc_zh, err_zh)
@@ -5085,11 +5092,11 @@ class SetupDoctorTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["binary_on_path"])
         self.assertEqual(
-            {"total": 16, "healthy": 0, "warning": 0, "error": 0, "not_detected": 16},
+            {"total": 17, "healthy": 0, "warning": 0, "error": 0, "not_detected": 17},
             payload["summary"],
         )
         self.assertEqual([], payload["findings"])
-        self.assertEqual(16, len(payload["targets"]))
+        self.assertEqual(17, len(payload["targets"]))
         # Strict JSON serialization without NaN/Inf
         json.dumps(payload, allow_nan=False)
 
@@ -5124,6 +5131,7 @@ class SetupDoctorTests(unittest.TestCase):
         setup_cli.plan_mcp_claude()
         setup_cli.plan_mcp_codex()
         setup_cli.plan_mcp_opencode()
+        setup_cli.plan_mcp_antigravity()
         setup_cli.plan_raycast()
         setup_cli.plan_waybar()
 
@@ -5132,7 +5140,7 @@ class SetupDoctorTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertTrue(payload["ok"])
         self.assertEqual(
-            {"total": 16, "healthy": 8, "warning": 0, "error": 0, "not_detected": 8},
+            {"total": 17, "healthy": 9, "warning": 0, "error": 0, "not_detected": 8},
             payload["summary"],
         )
         self.assertEqual([], payload["findings"])
@@ -5411,7 +5419,7 @@ class SetupDoctorTests(unittest.TestCase):
             "command": "setup doctor",
             "ok": False,
             "binary_on_path": True,
-            "summary": {"total": 16, "healthy": 0, "warning": 0, "error": 1, "not_detected": 15},
+            "summary": {"total": 17, "healthy": 0, "warning": 0, "error": 1, "not_detected": 16},
             "targets": [],
             "findings": [{
                 "target": "mcp-gemini",
@@ -5502,6 +5510,458 @@ class SetupDoctorTests(unittest.TestCase):
         cleaned = setup_cli._strip_ansi_bidi_ctrl(dirty)
         for canary in ("OSC_C1", "DCS_LEAK", "APC_LEAK", "UNTERM_OSC"):
             self.assertNotIn(canary, cleaned)
+
+
+class SetupMcpAntigravityTests(unittest.TestCase):
+    ENV_KEYS = SetupStatusTests.ENV_KEYS
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-agy-test-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+
+        env_patch: dict[str, str] = {"HOME": str(self.fake_home)}
+        if os.name == "nt":
+            env_patch["USERPROFILE"] = str(self.fake_home)
+        env_patcher = mock.patch.dict(os.environ, env_patch, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in self.ENV_KEYS:
+            os.environ.pop(key, None)
+
+        projects_dir = self.fake_home / ".claude" / "projects"
+        cfg_patcher = mock.patch.object(config, "CLAUDE_PROJECTS", str(projects_dir))
+        cfg_patcher.start()
+        self.addCleanup(cfg_patcher.stop)
+
+        which_patcher = mock.patch.object(
+            setup_cli.shutil,
+            "which",
+            side_effect=lambda name: "/usr/local/bin/tokens" if name == "tokens" else None,
+        )
+        which_patcher.start()
+        self.addCleanup(which_patcher.stop)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def _assert_mode(self, path: str | Path, expected: int) -> None:
+        if os.name == "posix":
+            actual = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertEqual(expected, actual, f"expected {oct(expected)} got {oct(actual)} for {path}")
+
+    def test_default_path_env_override_and_zero_heavy_imports(self) -> None:
+        expected_default = self.fake_home / ".gemini" / "config" / "mcp_config.json"
+        proc = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", "setup", "mcp-antigravity", "--dry-run", "--json"],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual("mcp-antigravity", payload["target"])
+        self.assertEqual("would_install", payload["state"])
+        self.assertEqual(str(expected_default), payload["path"])
+        self.assertFalse(expected_default.exists())
+
+        # Explicit env override + tilde expansion + whitespace fallback.
+        explicit = Path(self._tmp.name) / "custom-agy" / "mcp_config.json"
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": str(explicit)}):
+            self.assertEqual(str(explicit), setup_cli.antigravity_mcp_config_path())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": "~/alt-agy/mcp_config.json"}):
+            self.assertEqual(
+                str(self.fake_home / "alt-agy" / "mcp_config.json"),
+                setup_cli.antigravity_mcp_config_path(),
+            )
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": "   "}):
+            self.assertEqual(str(expected_default), setup_cli.antigravity_mcp_config_path())
+
+        # Fresh subprocess: zero heavy imports.
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "try:\n"
+            "    cli.main(['setup', 'mcp-antigravity', '--print'])\n"
+            "except SystemExit as e:\n"
+            "    assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc_imp = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc_imp.returncode, proc_imp.stderr + proc_imp.stdout)
+
+    def test_lifecycle_print_dry_run_install_idempotent_custom_cmd_and_uninstall(self) -> None:
+        cfg = self.fake_home / ".gemini" / "config" / "mcp_config.json"
+        self.assertFalse(cfg.exists())
+
+        # --print outputs official mcpServers schema without creating files.
+        rc_p, out_p, err_p = self._run_cli(["setup", "mcp-antigravity", "--print"])
+        self.assertEqual(0, rc_p, err_p)
+        self.assertEqual(
+            {"mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}},
+            json.loads(out_p),
+        )
+        self.assertFalse(cfg.exists())
+
+        # --dry-run reports would_install and diff without creating files.
+        rc_d, out_d, err_d = self._run_cli(["setup", "mcp-antigravity", "--dry-run", "--json"])
+        self.assertEqual(0, rc_d, err_d)
+        pd = json.loads(out_d)
+        self.assertEqual("would_install", pd["state"])
+        self.assertIn('"mcpServers"', pd["diff"])
+        self.assertFalse(cfg.exists())
+
+        # Uninstall missing file reports not_configured cleanly.
+        rc_um, out_um, _ = self._run_cli(["setup", "mcp-antigravity", "--uninstall", "--json"])
+        self.assertEqual(0, rc_um)
+        self.assertEqual("not_configured", json.loads(out_um)["state"])
+
+        # Fresh human install (EN) creates parent dir + 0600 file and prints Antigravity hint.
+        rc_en, out_en, err_en = self._run_cli(["setup", "mcp-antigravity", "--lang", "en"])
+        self.assertEqual(0, rc_en, err_en)
+        self.assertIn("Antigravity", out_en)
+        self.assertIn("Restart Antigravity", out_en)
+        self._assert_mode(cfg, 0o600)
+        self.assertEqual(
+            {"mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}},
+            json.loads(cfg.read_text(encoding="utf-8")),
+        )
+
+        # Idempotent re-run creates zero backups.
+        rc_r, out_r, err_r = self._run_cli(["setup", "mcp-antigravity", "--json"])
+        self.assertEqual(0, rc_r, err_r)
+        self.assertEqual("already_configured", json.loads(out_r)["state"])
+        self.assertEqual([], list(cfg.parent.glob("mcp_config.json.bak.*")))
+
+        # Custom --command updates with 0600 backup; subsequent default re-run stays idempotent.
+        custom_cmd = "/opt/tokens/bin/tokens"
+        rc_cmd, out_cmd, err_cmd = self._run_cli(
+            ["setup", "mcp-antigravity", "--command", custom_cmd, "--json"]
+        )
+        self.assertEqual(0, rc_cmd, err_cmd)
+        pcmd = json.loads(out_cmd)
+        self.assertEqual("installed", pcmd["state"])
+        self._assert_mode(pcmd["backup_path"], 0o600)
+        self.assertEqual(
+            {"command": custom_cmd, "args": ["mcp"]},
+            json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+        )
+        rc_keep, out_keep, _ = self._run_cli(["setup", "mcp-antigravity", "--json"])
+        self.assertEqual(0, rc_keep)
+        self.assertEqual("already_configured", json.loads(out_keep)["state"])
+
+        # Uninstall sole entry pops empty mcpServers container.
+        rc_u0, out_u0, err_u0 = self._run_cli(["setup", "mcp-antigravity", "--uninstall", "--json"])
+        self.assertEqual(0, rc_u0, err_u0)
+        self.assertEqual("uninstalled", json.loads(out_u0)["state"])
+        self.assertEqual({}, json.loads(cfg.read_text(encoding="utf-8")))
+
+        # Install + uninstall preserves unrelated top-level keys and sibling mcpServers (ZH output).
+        initial = {
+            "autoApprove": False,
+            "mcpServers": {
+                "filesystem": {"command": "npx", "args": ["-y", "fs-server"]},
+            },
+        }
+        cfg.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
+        rc_zh, out_zh, err_zh = self._run_cli(["setup", "mcp-antigravity", "--lang", "zh"])
+        self.assertEqual(0, rc_zh, err_zh)
+        self.assertIn("Antigravity", out_zh)
+        self.assertIn("重启 Antigravity", out_zh)
+        loaded = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(initial["autoApprove"], loaded["autoApprove"])
+        self.assertEqual(initial["mcpServers"]["filesystem"], loaded["mcpServers"]["filesystem"])
+        self.assertEqual({"command": "tokens", "args": ["mcp"]}, loaded["mcpServers"]["tokens"])
+
+        rc_u, out_u, err_u = self._run_cli(["setup", "mcp-antigravity", "--uninstall", "--json"])
+        self.assertEqual(0, rc_u, err_u)
+        self.assertEqual("uninstalled", json.loads(out_u)["state"])
+        self.assertEqual(initial, json.loads(cfg.read_text(encoding="utf-8")))
+
+        # Invalid --command values rejected with exit 2.
+        for bad_cmd in ("", "   ", "tokens\n--evil"):
+            rc_bad, _, err_bad = self._run_cli(["setup", "mcp-antigravity", "--command", bad_cmd])
+            self.assertEqual(2, rc_bad)
+            self.assertIn("--command", err_bad)
+
+    def test_conflicts_invalid_json_directory_and_broken_symlink(self) -> None:
+        cfg = self.fake_home / ".gemini" / "config" / "mcp_config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+
+        # Unmanaged mcpServers.tokens (including extra env key) refused without --force.
+        for unmanaged_entry in (
+            {"command": "other", "args": ["serve"]},
+            {"command": "tokens", "args": ["mcp"], "env": {"API_KEY": "secret"}},
+        ):
+            doc = {"mcpServers": {"tokens": unmanaged_entry}}
+            cfg.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+            rc_c, out_c, _ = self._run_cli(["setup", "mcp-antigravity", "--json", "--lang", "zh"])
+            self.assertEqual(1, rc_c)
+            pc = json.loads(out_c)
+            self.assertEqual("conflict", pc["state"])
+            self.assertIn("mcpServers.tokens", pc["message"])
+            self.assertEqual(doc, json.loads(cfg.read_text(encoding="utf-8")))
+
+            # Uninstall skips unmanaged entry untouched.
+            rc_ue, out_ue, _ = self._run_cli(["setup", "mcp-antigravity", "--uninstall", "--json"])
+            self.assertEqual(0, rc_ue)
+            self.assertEqual("external_config", json.loads(out_ue)["state"])
+            self.assertEqual(doc, json.loads(cfg.read_text(encoding="utf-8")))
+
+        # --force backs up (0600) and replaces conflicting entry.
+        rc_f, out_f, err_f = self._run_cli(["setup", "mcp-antigravity", "--force", "--json"])
+        self.assertEqual(0, rc_f, err_f)
+        pf = json.loads(out_f)
+        self.assertEqual("installed", pf["state"])
+        self._assert_mode(pf["backup_path"], 0o600)
+        self.assertEqual(
+            {"command": "tokens", "args": ["mcp"]},
+            json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+        )
+
+        # Invalid JSON, non-object root, non-object mcpServers refused untouched.
+        for raw, expected_state in (
+            ("{broken json", "invalid_json"),
+            ("[]", "invalid_settings"),
+            (json.dumps({"mcpServers": ["bad"]}), "invalid_mcp_servers"),
+        ):
+            cfg.write_text(raw, encoding="utf-8")
+            rc_bad, out_bad, _ = self._run_cli(["setup", "mcp-antigravity", "--json"])
+            self.assertEqual(1, rc_bad)
+            self.assertEqual(expected_state, json.loads(out_bad)["state"])
+            self.assertEqual(raw, cfg.read_text(encoding="utf-8"))
+
+        # Directory at config path refused safely.
+        cfg.unlink()
+        cfg.mkdir()
+        rc_dir, out_dir, _ = self._run_cli(["setup", "mcp-antigravity", "--json"])
+        self.assertEqual(1, rc_dir)
+        self.assertEqual("unreadable", json.loads(out_dir)["state"])
+        self.assertTrue(cfg.is_dir())
+        cfg.rmdir()
+
+        # Broken symlink at config path refused safely (POSIX).
+        if os.name == "posix":
+            os.symlink(str(self.fake_home / "does-not-exist.json"), str(cfg))
+            rc_sym, out_sym, _ = self._run_cli(["setup", "mcp-antigravity", "--json"])
+            self.assertEqual(1, rc_sym)
+            self.assertEqual("unreadable", json.loads(out_sym)["state"])
+            self.assertTrue(os.path.islink(cfg))
+            cfg.unlink()
+
+    def test_host_detection_boundaries_no_gemini_cli_false_positive(self) -> None:
+        def _agy_state(*, which_fn=None) -> str:
+            report = setup_cli.inspect_setup_status(
+                which=(lambda _n: None) if which_fn is None else which_fn,
+                category="mcp",
+            )
+            return {t["target"]: t["state"] for t in report["targets"]}["mcp-antigravity"]
+
+        # 1. Clean empty home -> not_detected.
+        self.assertEqual("not_detected", _agy_state())
+
+        # 2. Gemini CLI installed (~/.gemini, settings.json, ~/.gemini/config dir, `gemini` binary)
+        #    MUST NOT falsely report Antigravity as available!
+        (self.fake_home / ".gemini" / "config").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("{}\n", encoding="utf-8")
+        report_gemini = setup_cli.inspect_setup_status(
+            which=lambda name: "/usr/local/bin/gemini" if name == "gemini" else None,
+            category="mcp",
+        )
+        states_gemini = {t["target"]: t["state"] for t in report_gemini["targets"]}
+        self.assertEqual("available", states_gemini["mcp-gemini"])
+        self.assertEqual("not_detected", states_gemini["mcp-antigravity"])
+
+        # Whitespace-only env override also stays not_detected.
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": "   "}):
+            self.assertEqual("not_detected", _agy_state())
+
+        # 3. Binary `agy` on PATH -> available.
+        self.assertEqual(
+            "available",
+            _agy_state(which_fn=lambda name: "/usr/local/bin/agy" if name == "agy" else None),
+        )
+
+        # 4. ~/.gemini/antigravity dir -> available.
+        agy_dir = self.fake_home / ".gemini" / "antigravity"
+        agy_dir.mkdir()
+        self.assertEqual("available", _agy_state())
+        agy_dir.rmdir()
+        self.assertEqual("not_detected", _agy_state())
+
+        # 5. ~/.gemini/antigravity-cli dir -> available.
+        agy_cli_dir = self.fake_home / ".gemini" / "antigravity-cli"
+        agy_cli_dir.mkdir()
+        self.assertEqual("available", _agy_state())
+        agy_cli_dir.rmdir()
+        self.assertEqual("not_detected", _agy_state())
+
+        # 6. Existing ~/.gemini/config/mcp_config.json file alone -> available, then configured, then conflict.
+        cfg = self.fake_home / ".gemini" / "config" / "mcp_config.json"
+        cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "node"}}}), encoding="utf-8")
+        self.assertEqual("available", _agy_state())
+
+        rc_inst, _, err_inst = self._run_cli(["setup", "mcp-antigravity", "--json"])
+        self.assertEqual(0, rc_inst, err_inst)
+        self.assertEqual("configured", _agy_state())
+
+        cfg.write_text(
+            json.dumps({"mcpServers": {"tokens": {"command": "custom", "args": ["serve"]}}}),
+            encoding="utf-8",
+        )
+        self.assertEqual("conflict", _agy_state())
+        cfg.write_text(
+            json.dumps({"mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"], "env": {"K": "v"}}}}),
+            encoding="utf-8",
+        )
+        self.assertEqual("conflict", _agy_state())
+
+        # 7. Explicit TOKENS_ANTIGRAVITY_MCP_CONFIG override -> available even before file exists.
+        custom = Path(self._tmp.name) / "nonexistent-agy" / "mcp_config.json"
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": str(custom)}):
+            self.assertEqual("available", _agy_state())
+
+    def test_doctor_export_scripts_help_and_cp1252(self) -> None:
+        cfg = self.fake_home / ".gemini" / "config" / "mcp_config.json"
+
+        # 1. Configured: doctor healthy + export-script / export-uninstall include mcp-antigravity.
+        code, res = setup_cli.plan_mcp_antigravity()
+        self.assertEqual(0, code, res)
+
+        rc_doc, out_doc, err_doc = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(0, rc_doc, err_doc)
+        p_doc = json.loads(out_doc)
+        self.assertTrue(p_doc["ok"])
+        doc_map = {t["target"]: t["health"] for t in p_doc["targets"]}
+        self.assertEqual("healthy", doc_map["mcp-antigravity"])
+
+        bash_bin = _REAL_SHUTIL_WHICH("bash")
+        for shell in ("bash", "powershell"):
+            rc_es, out_es, err_es = self._run_cli(
+                ["setup", "status", "--category", "mcp", "--export-script", shell]
+            )
+            self.assertEqual(0, rc_es, err_es)
+            self.assertIn("tokens setup mcp-antigravity", out_es)
+            rc_eu, out_eu, err_eu = self._run_cli(
+                ["setup", "status", "--category", "mcp", "--export-uninstall", shell]
+            )
+            self.assertEqual(0, rc_eu, err_eu)
+            self.assertIn("tokens setup mcp-antigravity --uninstall", out_eu)
+            if shell == "bash" and bash_bin:
+                for script in (out_es, out_eu):
+                    chk = subprocess.run(
+                        [bash_bin, "-n"],
+                        input=script,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=15,
+                    )
+                    self.assertEqual(0, chk.returncode, chk.stderr)
+
+        # --category statusbar must exclude mcp-antigravity from exports.
+        rc_sb, out_sb, _ = self._run_cli(
+            ["setup", "status", "--category", "statusbar", "--export-script", "bash"]
+        )
+        self.assertEqual(0, rc_sb)
+        self.assertNotIn("mcp-antigravity", out_sb)
+
+        # 2. Conflict: doctor warning + privacy-safe export comment (never auto-written/uninstalled).
+        canary_secret = "sk-ant-AGY-CANARY-SECRET-777"
+        canary_sibling = "private_agy_internal_mcp"
+        cfg.write_text(
+            json.dumps({
+                "apiKey": canary_secret,
+                "mcpServers": {
+                    canary_sibling: {"command": "node"},
+                    "tokens": {"command": "other-agy-cmd", "args": ["serve"]},
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc_warn, out_warn, _ = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(0, rc_warn)
+        p_warn = json.loads(out_warn)
+        self.assertTrue(p_warn["ok"])
+        agy_findings = [f for f in p_warn["findings"] if f["target"] == "mcp-antigravity"]
+        self.assertEqual(1, len(agy_findings))
+        self.assertEqual("target_conflict", agy_findings[0]["code"])
+        self.assertIn("tokens setup mcp-antigravity --dry-run", agy_findings[0]["fix_hint"])
+        for leak in (str(self.fake_home), canary_secret, canary_sibling, "other-agy-cmd"):
+            self.assertNotIn(leak, out_warn)
+
+        rc_ec, out_ec, _ = self._run_cli(["setup", "status", "--export-script", "bash"])
+        self.assertEqual(0, rc_ec)
+        self.assertIn("# conflict: tokens setup mcp-antigravity --dry-run", out_ec)
+        self.assertNotIn("\ntokens setup mcp-antigravity\n", out_ec)
+
+        rc_euc, out_euc, _ = self._run_cli(["setup", "status", "--export-uninstall", "bash"])
+        self.assertEqual(0, rc_euc)
+        self.assertIn("# conflict: mcp-antigravity", out_euc)
+        self.assertNotIn("tokens setup mcp-antigravity --uninstall", out_euc)
+
+        # 3. Invalid JSON: doctor error exit 1 with zero privacy leaks.
+        cfg.write_text("{broken_json_canary_" + canary_secret, encoding="utf-8")
+        for extra in (["--json"], ["--markdown"], []):
+            rc_err, out_err, stderr_err = self._run_cli(["setup", "doctor", *extra, "--lang", "en"])
+            self.assertEqual(1, rc_err, stderr_err)
+            combined = out_err + stderr_err
+            self.assertIn("mcp-antigravity", combined)
+            self.assertNotIn(canary_secret, combined)
+            self.assertNotIn(str(self.fake_home), combined)
+
+        # 4. Scoped --help EN/ZH and strict cp1252 check for EN outputs.
+        rc_he, out_he, _ = self._run_cli(["setup", "mcp-antigravity", "--help"])
+        self.assertEqual(0, rc_he)
+        self.assertIn("TOKENS_ANTIGRAVITY_MCP_CONFIG", out_he)
+        self.assertIn("~/.gemini/config/mcp_config.json", out_he)
+        for flag in ("--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang"):
+            self.assertIn(flag, out_he)
+
+        rc_hz, out_hz, _ = self._run_cli(["setup", "mcp-antigravity", "--help", "--lang", "zh"])
+        self.assertEqual(0, rc_hz)
+        self.assertIn("演练", out_hz)
+        self.assertIn("示例", out_hz)
+        self.assertIn("TOKENS_ANTIGRAVITY_MCP_CONFIG", out_hz)
+
+        cfg.unlink()
+        for argv in (
+            ["setup", "mcp-antigravity", "--help", "--lang", "en"],
+            ["setup", "mcp-antigravity", "--dry-run", "--lang", "en"],
+            ["setup", "mcp-antigravity", "--print", "--lang", "en"],
+            ["setup", "status", "--lang", "en"],
+            ["setup", "doctor", "--lang", "en"],
+        ):
+            buf = io.BytesIO()
+            cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+            with contextlib.redirect_stdout(cp_stream):
+                try:
+                    rc_cp = setup_cli.run_cli(argv, stream=cp_stream)
+                except SystemExit as exc:
+                    rc_cp = exc.code
+            cp_stream.flush()
+            self.assertEqual(0, rc_cp, argv)
+            self.assertTrue(buf.getvalue().decode("cp1252").strip())
 
 
 if __name__ == "__main__":
