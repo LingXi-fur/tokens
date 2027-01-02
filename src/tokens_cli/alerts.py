@@ -331,12 +331,19 @@ def _peak_hourly_spend(rows, window_seconds):
     return best
 
 
+def _normalize_webhook_severity(raw):
+    """Normalize severity strings (``info``, ``warn``/``warning``, ``critical``)."""
+    if isinstance(raw, str):
+        return _WEBHOOK_SEVERITY_MAP.get(raw.strip().lower(), SEVERITY_WARNING)
+    return SEVERITY_WARNING
+
+
 class AlertEvent(tuple):
     """4-tuple ``(key, cost, baseline, reason)`` carrying a ``severity`` attribute."""
 
     def __new__(cls, key, cost, baseline, reason, severity=SEVERITY_WARNING):
         obj = super().__new__(cls, (key, cost, baseline, reason))
-        obj.severity = severity if severity in _VALID_SEVERITIES else SEVERITY_WARNING
+        obj.severity = _normalize_webhook_severity(severity)
         return obj
 
 
@@ -1153,6 +1160,9 @@ _WEBHOOK_URL_SECRET_RE = re.compile(
     r"|oapi\.dingtalk\.com\.?(?::\d{1,5})?/robot/)"
     r"[^\s'\"<>|;,)\]`]+"
 )
+_WEBHOOK_URL_USERINFO_RE = re.compile(
+    r"(?i)(https?://)[^\s/@?#\"'<>|;,)\]`]+@"
+)
 _WEBHOOK_KNOWN_SECRET_RE = re.compile(
     r"\b(?:"
     r"sk-[A-Za-z0-9_-]{8,}"
@@ -1170,15 +1180,15 @@ _WEBHOOK_QUERY_SECRET_RE = re.compile(
     r"|auth[_-]?token|client[_-]?secret|webhook[_-]?key|bot[_-]?key"
     r"|secret|password|passwd|token|signature)|key|sign|sig))"
     r"(?P<sep>=)(?!\[redacted\])"
-    r"(?P<val>[^\s\"'&<>|;,)`}{]+)"
+    r"(?P<val>[^\s\"'&<>|;,)\]`}{]+)"
 )
 _WEBHOOK_KV_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?P<kq>[\"']?)"
-    r"(?P<key>(?:[A-Za-z0-9_]{0,64}(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"(?i)(?<![A-Za-z0-9_-])(?P<kq>[\"']?)"
+    r"(?P<key>(?:[A-Za-z0-9_-]{0,64}(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
     r"|auth[_-]?token|client[_-]?secret|webhook[_-]?url|webhook[_-]?key|bot[_-]?key"
-    r"|secret|password|passwd|token|signature)|key|sign))"
+    r"|secret|password|passwd|token|signature)|(?:--?)?(?:key|sign)))"
     r"(?P=kq)(?P<sep>\s*[:=]\s*)"
-    r"(?:(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<sq>'(?:\\.|[^'\\])*')|(?!\[redacted\])(?P<bare>[^\s\"'&,;}{<>|)`]+))"
+    r"(?:(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<sq>'(?:\\.|[^'\\])*')|(?!\[redacted\])(?P<bare>[^\s\"'&,;}{<>|)\]`]+))"
 )
 _DISCORD_COLORS = {
     SEVERITY_CRITICAL: 0xD93025,
@@ -1396,6 +1406,7 @@ def _scrub_webhook_text(value, *, max_len=_MAX_TEXT_LEN, raw_session=None):
         if unicodedata.category(ch) not in ("Cc", "Cf")
     )
     cleaned = _WEBHOOK_URL_SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_URL_USERINFO_RE.sub(r"\1[redacted]@", cleaned)
     cleaned = _WEBHOOK_FILE_URI_RE.sub("[redacted]", cleaned)
     cleaned = _WEBHOOK_UNC_RE.sub("[redacted]", cleaned)
     cleaned = _WEBHOOK_UNC_FWD_RE.sub("[redacted]", cleaned)
@@ -1448,7 +1459,11 @@ def _escape_webhook_markdown(text):
 
 
 def _truncate_utf8_bytes(text, max_bytes):
-    """Truncate ``text`` cleanly on a UTF-8 char boundary without broken escapes."""
+    """Truncate plain/escaped ``text`` cleanly on a UTF-8 char boundary.
+
+    Not HTML-tag aware: callers embedding fixed markup (such as a short
+    leading ``<font>`` tag) must keep it well within ``max_bytes``.
+    """
     raw = str(text).encode("utf-8")
     if len(raw) <= max_bytes:
         return str(text)
@@ -1509,11 +1524,7 @@ def _extract_webhook_alert(alert_event, *, is_zh):
     else:
         raw = {}
 
-    sev_raw = raw.get("severity")
-    if isinstance(sev_raw, str):
-        severity = _WEBHOOK_SEVERITY_MAP.get(sev_raw.strip().lower(), SEVERITY_WARNING)
-    else:
-        severity = SEVERITY_WARNING
+    severity = _normalize_webhook_severity(raw.get("severity"))
 
     rule_raw = raw.get("rule") if raw.get("rule") is not None else raw.get("reason")
     rule = "p99"
@@ -1613,7 +1624,9 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
     ``"slack"`` (Block Kit), ``"discord"`` (Embed), ``"feishu"``
     (interactive card with ``plain_text`` fields), ``"wecom"`` (WeCom
     Markdown), and ``"dingtalk"`` (DingTalk Markdown with
-    ``at.isAtAll: False``) in ``"en"`` or ``"zh"``.
+    ``at.isAtAll: False``) in ``"en"`` or ``"zh"``.  Normalizes severity
+    consistently to ``"info"``, ``"warning"`` (alias ``"warn"``), or
+    ``"critical"`` for both :class:`AlertEvent` and ``dict`` inputs.
     Performs zero network I/O and guarantees strict JSON serializability
     (``json.dumps(..., allow_nan=False)``).
     """

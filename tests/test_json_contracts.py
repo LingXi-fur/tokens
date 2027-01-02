@@ -2473,6 +2473,35 @@ class AlertsWebhookTests(unittest.TestCase):
             if target == "wecom":
                 self.assertLess(len(zh_payload["markdown"]["content"].encode("utf-8")), 4096)
 
+        # P2-3: AlertEvent and dict inputs normalize info/warn/warning/critical symmetrically.
+        self.assertEqual(alerts.SEVERITY_INFO, alerts.AlertEvent(("claude", "s1"), 2.0, 1.0, "p99", severity="info").severity)
+        self.assertEqual(alerts.SEVERITY_WARNING, alerts.AlertEvent(("claude", "s1"), 2.0, 1.0, "p99", severity="warn").severity)
+        self.assertEqual(alerts.SEVERITY_WARNING, alerts.AlertEvent(("claude", "s1"), 2.0, 1.0, "p99", severity="bogus").severity)
+        info_ev = alerts.AlertEvent(("claude", "raw-info-session"), 2.5, 1.0, "p99", severity=alerts.SEVERITY_INFO)
+        info_dict = {
+            "source": "claude",
+            "session_key": alerts._session_key("claude", "raw-info-session"),
+            "cost_usd": 2.5,
+            "baseline_usd": 1.0,
+            "reason": "p99",
+            "severity": "info",
+        }
+        for target in ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"):
+            for lang in ("en", "zh"):
+                with self.subTest(symmetry_target=target, lang=lang):
+                    from_ev = alerts.format_webhook_payload(info_ev, target=target, lang=lang)
+                    from_dict = alerts.format_webhook_payload(info_dict, target=target, lang=lang)
+                    self.assertEqual(from_ev, from_dict)
+                    self.assertNotIn("raw-info-session", json.dumps(from_ev, ensure_ascii=False, allow_nan=False))
+                    if target == "generic":
+                        self.assertEqual("info", from_ev["severity"])
+                    elif target == "wecom":
+                        self.assertIn('<font color="info">', from_ev["markdown"]["content"])
+                    elif target == "feishu":
+                        self.assertEqual("blue", from_ev["card"]["header"]["template"])
+                    elif target == "discord":
+                        self.assertEqual(0x1A73E8, from_ev["embeds"][0]["color"])
+
     def test_wecom_and_dingtalk_injection_redaction_and_redos(self):
         import time
         from tokens_cli import alerts
@@ -2490,6 +2519,9 @@ class AlertsWebhookTests(unittest.TestCase):
             ("https://user:DT_PASS2@oapi.dingtalk.com.:443/robot/send/v2?ACCESS_TOKEN=DT_UPPER_TOK&SIGN=DT_UPPER_SIGN", ("DT_PASS2", "DT_UPPER_TOK", "DT_UPPER_SIGN")),
             ("https://relay.example.org/webhook/send?KEY=RELAY_KEY_77&ACCESS_TOKEN=RELAY_TOK_77&SIGN=RELAY_SIGN_77", ("RELAY_KEY_77", "RELAY_TOK_77", "RELAY_SIGN_77")),
             ("send?KEY=MIX_KEY_88&ACCESS_TOKEN=MIX_TOK_88&SIGN=MIX_SIGN_88", ("MIX_KEY_88", "MIX_TOK_88", "MIX_SIGN_88")),
+            ("https://user:UINFO_PASS_99@evil.example?key=UINFO_KEY_99", ("UINFO_PASS_99", "UINFO_KEY_99")),
+            ("https://user:UINFO_PASS_WC@qyapi.weixin.qq.com?key=UINFO_KEY_WC", ("UINFO_PASS_WC", "UINFO_KEY_WC")),
+            ("my-api-key=HYPH_API_99 x-auth-token: HYPH_TOK_99 --key=FLAG_KEY_99 --sign=FLAG_SIGN_99", ("HYPH_API_99", "HYPH_TOK_99", "FLAG_KEY_99", "FLAG_SIGN_99")),
         ]
         for raw_text, canaries in secret_urls:
             s_wh = alerts._scrub_webhook_text(raw_text, max_len=2048)
@@ -2504,10 +2536,32 @@ class AlertsWebhookTests(unittest.TestCase):
                 self.assertNotIn(canary, s_md, f"md scrub leaked {canary}: {s_md}")
                 self.assertNotIn(canary, md_doc, f"render_alerts_markdown leaked {canary}: {md_doc}")
 
-        # Legitimate session_key parameter must not be falsely redacted.
-        benign = "session_key=0123456789abcdef01234567"
-        self.assertEqual(benign, alerts._scrub_webhook_text(benign))
-        self.assertEqual(benign, alerts._scrub_markdown_text(benign))
+        # P2-1 idempotency: already-redacted userinfo stays single [redacted]@.
+        once_ui = alerts._scrub_webhook_text("https://user:PASS123@evil.example?key=SEC123")
+        self.assertEqual("https://[redacted]@evil.example?key=[redacted]", once_ui)
+        self.assertEqual(once_ui, alerts._scrub_webhook_text(once_ui))
+
+        # P2-2: legitimate underscore/hyphenated non-secret keys must not be falsely redacted.
+        for benign in (
+            "session_key=0123456789abcdef01234567",
+            "session-key=abc",
+            "co-sign=true",
+            "token_count=100",
+            "monkey=1",
+            "design=foo",
+        ):
+            self.assertEqual(benign, alerts._scrub_webhook_text(benign))
+            self.assertEqual(benign, alerts._scrub_markdown_text(benign))
+        benign_url = "https://example.org/docs?session-key=abc&co-sign=true"
+        self.assertEqual(benign_url, alerts._scrub_markdown_text(benign_url))
+
+        # P3-1: closing bracket ']' around URL/KV values is preserved without swallowing outer ']'.
+        bracketed = "[https://evil.example/hook?key=BRACKET_SECRET]"
+        scrubbed_md_br = alerts._scrub_markdown_text(bracketed)
+        self.assertEqual("[https://evil.example/hook?key=[redacted]]", scrubbed_md_br)
+        self.assertEqual(scrubbed_md_br, alerts._scrub_markdown_text(scrubbed_md_br))
+        self.assertEqual("[key=[redacted]]", alerts._scrub_webhook_text("[key=BRACKET_SECRET]"))
+        self.assertEqual("key=[redacted]", alerts._scrub_webhook_text("key=[redacted]"))
 
         # Markdown / HTML / mention / ANSI / C1 / CRLF / Unicode Cf adversarial injection
         hostile = {
@@ -2577,11 +2631,14 @@ class AlertsWebhookTests(unittest.TestCase):
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + "x" * 100_000,
             "https://oapi.dingtalk.com/robot/send?access_token=" + "x" * 100_000 + "&sign=" + "y" * 20_000,
             "https://" + "a" * 100_000 + "@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET",
+            "https://" + "a" * 100_000 + "@evil.example",
             "?" + "a" * 100_000,
             "?key" * 25_000,
             "&sign" * 25_000,
             "&access_token" * 8_000,
             "key_" * 25_000,
+            "-" * 100_000,
+            "session-key=" * 8_000,
         )
         for sample in redos_inputs:
             t0 = time.perf_counter()

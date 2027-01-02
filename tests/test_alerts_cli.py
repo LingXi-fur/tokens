@@ -554,6 +554,41 @@ class AlertsCliPreviewTests(unittest.TestCase):
                 self.assertIn("dingtalk", err_bad)
                 self.assertNotIn("SWAPPED_SECRET_KEY", err_bad)
 
+    def test_error_paths_redact_webhook_urls_and_secrets_globally(self) -> None:
+        wecom_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7abc-4bc4-97a0-0ec2sifa5aaa"
+        ding_url = "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789abcdef0123456789&sign=DT_SIGN_VAL"
+        uinfo_url = "https://user:UINFO_PASS_XYZ@evil.example?key=UINFO_KEY_XYZ"
+        cases = [
+            (["alerts", "preview", wecom_url], ("693a91f6", "0ec2sifa5aaa")),
+            (["alerts", "preview", ding_url], ("abcdef01234567", "DT_SIGN_VAL")),
+            (["alerts", wecom_url], ("693a91f6",)),
+            (["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--severity", ding_url], ("abcdef01234567", "DT_SIGN_VAL")),
+            (["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--target", "key: MY_COLON_SECRET"], ("MY_COLON_SECRET",)),
+            (["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--target", "sk-proj-secret123456789"], ("sk-proj-secret123456789",)),
+            (["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--target", uinfo_url], ("UINFO_PASS_XYZ", "UINFO_KEY_XYZ")),
+            (["alerts", "simulate", "--source", wecom_url], ("693a91f6",)),
+            (["alerts", "simulate", "--timezone", ding_url], ("abcdef01234567", "DT_SIGN_VAL")),
+            (["alerts", "simulate", "--threshold", wecom_url], ("693a91f6",)),
+            (["alerts", "status", "--hours", wecom_url], ("693a91f6",)),
+            (["alerts", "status", "--lang", ding_url], ("abcdef01234567",)),
+            (["alerts", "preview", "--key=CLI_FLAG_SECRET"], ("CLI_FLAG_SECRET",)),
+            (["alerts", "preview", "--sign=CLI_SIGN_SECRET"], ("CLI_SIGN_SECRET",)),
+            (["alerts", "preview", "--api-key=CLI_API_SECRET"], ("CLI_API_SECRET",)),
+        ]
+        for argv, canaries in cases:
+            for lang in ("en", "zh"):
+                with self.subTest(argv=argv, lang=lang):
+                    cmd = list(argv)
+                    if "--lang" not in cmd:
+                        cmd.extend(["--lang", lang])
+                    rc, out, err = _run_alerts(cmd)
+                    self.assertEqual(rc, 2, f"expected rc=2, got {rc}, out={out!r}, err={err!r}")
+                    self.assertEqual(out, "")
+                    self.assertEqual(len(err.splitlines()), 1, f"expected single-line stderr: {err!r}")
+                    for canary in canaries:
+                        self.assertNotIn(canary, err, f"secret {canary!r} leaked in stderr: {err!r}")
+                    self.assertNotIn("\x1b", err)
+
     def test_preview_blocks_ssrf_http_private_and_credentials(self) -> None:
         blocked = [
             ("http://alerts.example.org/hook?token=SECRET_HTTP", "scheme_not_https"),

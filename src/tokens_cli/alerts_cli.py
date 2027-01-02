@@ -360,11 +360,13 @@ def _t(lang: str, key: str, **kwargs: Any) -> str:
 
 
 def _scrub_err_token(value: str, max_len: int = 64) -> str:
+    from . import alerts
+
+    cleaned = alerts._scrub_webhook_text(str(value), max_len=max_len + 1)
     cleaned = "".join(
-        ch for ch in str(value)
+        ch for ch in cleaned
         if ord(ch) >= 0x20 and ord(ch) != 0x7F and unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
-    )
-    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+    ).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len] + "..."
     return cleaned
@@ -1211,12 +1213,7 @@ def run_cli(argv: list[str], *, stream: Any = None, err_stream: Any = None) -> i
         return 2
     target = DEFAULT_TARGET if target_raw is None else target_raw.strip().lower()
     if target not in TARGETS:
-        bad_target = target_raw or ""
-        if "://" in bad_target or "=" in bad_target:
-            from . import alerts
-
-            bad_target = alerts._scrub_webhook_text(bad_target, max_len=64)
-        err.write(_err_line(active_lang, "invalid_target", value=_scrub_err_token(bad_target)))
+        err.write(_err_line(active_lang, "invalid_target", value=_scrub_err_token(target_raw or "")))
         return 2
     severity = DEFAULT_SEVERITY if severity_raw is None else severity_raw.strip().lower()
     if severity not in SEVERITIES:
