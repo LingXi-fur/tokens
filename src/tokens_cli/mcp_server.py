@@ -60,18 +60,21 @@ MAX_COVERAGE_UNPRICED_MODELS = 30
 MAX_COVERAGE_RECOMMENDATIONS = 20
 MAX_COVERAGE_MODEL_LEN = 160
 MAX_COVERAGE_DETAIL_LEN = 160
-MAX_COVERAGE_CMD_LEN = 512
+MAX_COVERAGE_CMD_LEN = 1024
+MAX_TIMEZONE_LEN = 128
 MAX_CONTENT_LENGTH = 16 * 1024 * 1024
 
 _CONTENT_LENGTH_RE = re.compile(rb"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE)
 _CONTROL_BIDI_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
 )
+_TIMEZONE_NAME_RE = re.compile(r"^[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+){0,3}\Z")
 _COVERAGE_PATH_LEAK_RE = re.compile(
-    r"(?:/Users/|/home/|[A-Za-z]:\\+Users\\+|[A-Za-z]:/+Users/+|\\+Users\\+)[^\s\"'`<>|,;\[\]]*",
+    r"(?:/Users/|/home/|(?<![A-Za-z0-9_])[A-Za-z]:\\+Users\\+|(?<![A-Za-z0-9_])[A-Za-z]:/+Users/+|\\+Users\\+)",
     re.IGNORECASE,
 )
 _ISO_FRAC_RE = re.compile(r"(\.\d+)(?=[+-]\d{2}:\d{2}\Z|\Z)")
+_ISO_COMPACT_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})?\Z")
 _FORBIDDEN_COVERAGE_PATH_KEYS = frozenset({
     "path",
     "cache_path",
@@ -316,10 +319,11 @@ def _tool_definitions():
                     },
                     "sources": {
                         "type": "array",
+                        "minItems": 1,
                         "maxItems": len(all_sources),
                         "items": {"type": "string", "enum": all_sources},
                         "description": (
-                            "Optional list of log sources to include in coverage audit "
+                            "Optional non-empty list of log sources to include in coverage audit "
                             "(claude, gemini, codex, opencode, antigravity, cline, pi, qwen, ccr)."
                         ),
                     },
@@ -333,6 +337,7 @@ def _tool_definitions():
                     },
                     "timezone": {
                         "type": "string",
+                        "maxLength": MAX_TIMEZONE_LEN,
                         "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
                     },
                 },
@@ -561,9 +566,17 @@ def _validate_timezone(value, config_mod):
     if not isinstance(value, str) or not value.strip():
         raise ToolArgumentError("timezone must be a non-empty IANA timezone string")
     name = value.strip()
+    if (
+        len(name) > MAX_TIMEZONE_LEN
+        or not _TIMEZONE_NAME_RE.fullmatch(name)
+        or any(seg in (".", "..") for seg in name.split("/"))
+    ):
+        raise ToolArgumentError(
+            "unknown timezone; expected an IANA zone name such as Europe/Berlin"
+        )
     try:
         tz_obj = ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError, KeyError):
+    except (ZoneInfoNotFoundError, ValueError, KeyError, OSError, RecursionError):
         raise ToolArgumentError(
             "unknown timezone; expected an IANA zone name such as Europe/Berlin"
         ) from None
@@ -1110,6 +1123,8 @@ def _validate_sources(value, source_registry):
         return None
     if not isinstance(value, list):
         raise ToolArgumentError("sources must be a list of valid source names")
+    if len(value) == 0:
+        raise ToolArgumentError("sources must contain at least 1 valid source name")
     max_items = len(source_registry.NAMES)
     if len(value) > max_items:
         raise ToolArgumentError(
@@ -1129,7 +1144,30 @@ def _validate_sources(value, source_registry):
         if name not in seen:
             seen.add(name)
             deduped.append(name)
-    return deduped if deduped else None
+    return deduped
+
+
+def _normalize_iso_timestamp(raw_ts):
+    iso = raw_ts.strip()
+    if not iso:
+        return ""
+    if iso.endswith(("Z", "z")):
+        iso = iso[:-1] + "+00:00"
+    else:
+        sep_idx = max(iso.find("T"), iso.find("t"), iso.find(" "))
+        if sep_idx != -1:
+            date_part = iso[:sep_idx + 1]
+            time_part = iso[sep_idx + 1:]
+            match = _ISO_COMPACT_OFFSET_RE.search(time_part)
+            if match is not None:
+                mm = match.group(2) or "00"
+                time_part = time_part[:match.start()] + f"{match.group(1)}:{mm}"
+                iso = date_part + time_part
+    return _ISO_FRAC_RE.sub(
+        lambda m: "." + m.group(1)[1:7].ljust(6, "0"),
+        iso,
+        count=1,
+    )
 
 
 def _reindex_records_for_tz(records, tz_obj):
@@ -1139,24 +1177,20 @@ def _reindex_records_for_tz(records, tz_obj):
             continue
         ts = rec.get("ts")
         if isinstance(ts, str) and ts:
-            iso = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
-            iso = _ISO_FRAC_RE.sub(
-                lambda m: "." + m.group(1)[1:7].ljust(6, "0"),
-                iso,
-                count=1,
-            )
-            try:
-                dt = datetime.fromisoformat(iso)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=tz_obj)
-                else:
-                    dt = dt.astimezone(tz_obj)
-                rec_copy = dict(rec)
-                rec_copy["date"] = dt.date().isoformat()
-                reindexed.append(rec_copy)
-                continue
-            except ValueError:
-                pass
+            iso = _normalize_iso_timestamp(ts)
+            if iso:
+                try:
+                    dt = datetime.fromisoformat(iso)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=tz_obj)
+                    else:
+                        dt = dt.astimezone(tz_obj)
+                    rec_copy = dict(rec)
+                    rec_copy["date"] = dt.date().isoformat()
+                    reindexed.append(rec_copy)
+                    continue
+                except ValueError:
+                    pass
         reindexed.append(rec)
     return reindexed
 
@@ -1183,7 +1217,15 @@ def _build_local_path_prefix_re(config_mod, pricing_catalog_mod, pricing_overrid
                 variants.append(real)
         except (OSError, ValueError):
             pass
+        expanded = []
         for variant in variants:
+            expanded.append(variant)
+            folded = pricing_overrides_mod._rt_strip_and_redact(
+                variant, "en", redact_paths=False,
+            )
+            if folded and folded != variant:
+                expanded.append(folded)
+        for variant in expanded:
             base = variant.rstrip("/\\")
             if len(base) < 2 or ("/" not in base and "\\" not in base):
                 continue
@@ -1194,10 +1236,43 @@ def _build_local_path_prefix_re(config_mod, pricing_catalog_mod, pricing_overrid
         return None
     ordered = sorted(prefixes, key=lambda item: (-len(item), item))
     pattern = "|".join(
-        re.escape(prefix) + r"(?:[/\\][^\s\"'`<>|,;\[\]]*)?"
+        re.escape(prefix) + r"(?=$|[/\\\s\"'`<>|,;\[\]])"
         for prefix in ordered
     )
     return re.compile(pattern, re.IGNORECASE)
+
+
+def _redact_anchor_matches(text, anchor_re, pricing_overrides_mod):
+    if not text or anchor_re is None:
+        return text
+    out = []
+    cursor = 0
+    n = len(text)
+    while cursor < n:
+        match = anchor_re.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        start = match.start()
+        m_end = match.end()
+        matched = match.group(0)
+        if "\\" in matched:
+            sep_hint = "\\"
+        elif "/" in matched:
+            sep_hint = "/"
+        else:
+            sep_hint = ""
+        path_end = pricing_overrides_mod._rt_consume_path(
+            text,
+            start,
+            m_end,
+            is_file_uri=False,
+            sep_hint=sep_hint,
+        )
+        out.append(text[cursor:start])
+        out.append("[path]")
+        cursor = max(path_end, m_end)
+    return "".join(out)
 
 
 def _sanitize_coverage_string(
@@ -1210,14 +1285,11 @@ def _sanitize_coverage_string(
 ):
     if not value:
         return ""
-    text = value
-    if prefix_re is not None:
-        text = prefix_re.sub("[path]", text)
-    text = _COVERAGE_PATH_LEAK_RE.sub("[path]", text)
-    text = pricing_overrides_mod._rt_strip_and_redact(text, "en", redact_paths=True)
-    if prefix_re is not None:
-        text = prefix_re.sub("[path]", text)
-    text = _COVERAGE_PATH_LEAK_RE.sub("[path]", text)
+    # Strip ANSI/C1/control/bidi (including zero-width Cf) and redact spaced/URI/UNC paths first,
+    # then apply dynamic local-prefix and user-root anchors as defense-in-depth.
+    text = pricing_overrides_mod._rt_strip_and_redact(value, "en", redact_paths=True)
+    text = _redact_anchor_matches(text, prefix_re, pricing_overrides_mod)
+    text = _redact_anchor_matches(text, _COVERAGE_PATH_LEAK_RE, pricing_overrides_mod)
     if max_len is not None and len(text) > max_len:
         text = text[:max_len]
     if field_name == "model" and not text:

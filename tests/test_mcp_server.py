@@ -2553,6 +2553,7 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
         self.assertEqual(props["days"]["maximum"], 3650)
         self.assertEqual(props["days"]["default"], 30)
         self.assertEqual(props["sources"]["type"], "array")
+        self.assertEqual(props["sources"]["minItems"], 1)
         self.assertEqual(props["sources"]["maxItems"], 9)
         self.assertEqual(
             props["sources"]["items"]["enum"],
@@ -2561,6 +2562,7 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
         self.assertEqual(props["unpriced_only"]["type"], "boolean")
         self.assertFalse(props["unpriced_only"]["default"])
         self.assertEqual(props["timezone"]["type"], "string")
+        self.assertEqual(props["timezone"]["maxLength"], mcp_server.MAX_TIMEZONE_LEN)
 
         resources = mcp_server._resource_definitions()
         self.assertEqual(len(resources), 8)
@@ -2803,6 +2805,25 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
             )
         self.assertEqual(fixed_res["coverage"]["totals"]["calls"], 1)
 
+        # P3-1: surrounding whitespace & compact offsets (+0000, -0500, .5+00) work on Py 3.9+ without mutating input.
+        import copy
+
+        compact_records = [
+            self._make_record(source="claude", model="claude-sonnet-4.6", day="2026-12-23", ts=" 2026-12-23T18:00:00Z ", inp=100, out=50),
+            self._make_record(source="claude", model="claude-sonnet-4.6", day="2026-12-23", ts="2026-12-23T18:00:00+0000", inp=100, out=50),
+            self._make_record(source="claude", model="claude-sonnet-4.6", day="2026-12-23", ts="2026-12-23T13:00:00-0500", inp=100, out=50),
+            self._make_record(source="claude", model="claude-sonnet-4.6", day="2026-12-23", ts="2026-12-23T18:00:00.5+00", inp=100, out=50),
+        ]
+        snapshot_in = copy.deepcopy(compact_records)
+        with mock.patch("tokens_cli.readers.read_all", return_value=compact_records):
+            compact_sh = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "days": 1, "sources": ["claude"], "timezone": "Asia/Shanghai"},
+                now=probe_now,
+            )
+        self.assertEqual(compact_sh["coverage"]["totals"]["calls"], 4)
+        self.assertEqual(compact_sh["coverage"]["totals"]["tokens"], 600)
+        self.assertEqual(compact_records, snapshot_in)
+
     def test_coverage_truncation_bounds_protect_llm_context(self) -> None:
         from tokens_cli import pricing_coverage
 
@@ -2977,6 +2998,9 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
             {"include_coverage": False, "days": True},
             {"include_coverage": False, "days": 3651},
             {"sources": "claude"},
+            {"sources": []},
+            {"include_coverage": True, "sources": []},
+            {"include_coverage": False, "sources": []},
             {"sources": 123},
             {"sources": [123]},
             {"sources": [None]},
@@ -2993,6 +3017,15 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
             {"timezone": 123},
             {"timezone": True},
             {"timezone": f"Mars/{sentinel}"},
+            {"timezone": "A" * 500},
+            {"include_coverage": False, "timezone": "A" * 500},
+            {"timezone": "a/" * 500 + "b"},
+            {"include_coverage": False, "timezone": "a/" * 500 + "b"},
+            {"timezone": "America/../UTC"},
+            {"timezone": "America//Chicago"},
+            {"timezone": "America\\Chicago"},
+            {"timezone": "A/B/C/D/E"},
+            {"timezone": "UTC\x00"},
             {"include_coverage": False, "timezone": "Mars/Olympus"},
             {f"extra_{sentinel}": 1},
         ]
@@ -3012,9 +3045,12 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {"name": "tokens_pricing_status", "arguments": args},
                     })
+                    self.assertNotIn("error", rpc, args)
                     self.assertTrue(rpc["result"]["isError"], args)
                     err_text = rpc["result"]["content"][0]["text"]
                     self.assertNotIn(sentinel, err_text)
+                    self.assertNotIn("tzdata", err_text)
+                    self.assertNotIn("site-packages", err_text)
                     self.assertNotIn(str(self.home), err_text)
                     self.assertNotIn(str(self.cache), err_text)
             status_mock.assert_not_called()
@@ -3081,6 +3117,153 @@ class McpWave67PricingCoverageTests(unittest.TestCase):
         self.assertEqual(res_payload["totals"]["priced_tokens"], 1500)
         self.assertEqual(res_payload["totals"]["unpriced_tokens"], 500)
         self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_r190_p1_2_spaced_paths_file_uri_and_non_ascii_home_smuggling(self) -> None:
+        non_ascii_home = "/opt/\u7528\u6237\u7a7a\u95f4"
+        spaced_records = [
+            self._make_record(
+                source="claude",
+                model="/Users/alice/Application Support/SecretProject/weights.gguf",
+                day="2026-12-24",
+                inp=900,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model=f"{self.home}/My Secret Folder/token.key",
+                day="2026-12-24",
+                inp=800,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model=f"custom:{self.home}/My Secret Folder/token.key",
+                day="2026-12-24",
+                inp=750,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model="/home/bob/My Secret Dir/weights.bin",
+                day="2026-12-24",
+                inp=700,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model=r"C:\Users\carol\My Documents\secret_key.gguf",
+                day="2026-12-24",
+                inp=650,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model=r"custom:C:\Users\carol\My Documents\secret_key.gguf",
+                day="2026-12-24",
+                inp=600,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model="file:///Users/eve/secret.pem",
+                day="2026-12-24",
+                inp=550,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model="prefix:/Users/alice/Application Support/SecretProject/weights.gguf",
+                day="2026-12-24",
+                inp=500,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model="foo/Us\u200bers/grace/Application Support/secret.gguf",
+                day="2026-12-24",
+                inp=450,
+                out=100,
+            ),
+            self._make_record(
+                source="claude",
+                model="custom:/opt/\u7528\u6237\u200b\u7a7a\u95f4/My Secret Dir/secret_key.gguf",
+                day="2026-12-24",
+                inp=400,
+                out=100,
+            ),
+        ]
+
+        with mock.patch.dict(os.environ, {"HOME": non_ascii_home}, clear=False), \
+                mock.patch("tokens_cli.readers.read_all", return_value=spaced_records):
+            res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "timezone": "UTC"},
+                now=self.now_dt,
+            )
+
+        cov = res["coverage"]
+        serialized = json.dumps(cov, ensure_ascii=False, allow_nan=False)
+        for forbidden in (
+            str(self.home),
+            str(self.cache),
+            non_ascii_home,
+            "{U+7528}",
+            "Application Support",
+            "SecretProject",
+            "weights.gguf",
+            "My Secret Folder",
+            "token.key",
+            "My Secret Dir",
+            "weights.bin",
+            "My Documents",
+            "secret_key.gguf",
+            "secret.pem",
+            "secret.gguf",
+            "fil[path]",
+            "prefi[path]",
+            "/Users/",
+            "/home/",
+            "C:\\Users\\",
+            "alice",
+            "bob",
+            "carol",
+            "eve",
+            "grace",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+        # Verify file:///Users/... becomes exactly [path] and prefix:/Users/... becomes prefix:[path].
+        sanitized_models = {row["model"] for row in cov["models"]}
+        self.assertIn("[path]", sanitized_models)
+        self.assertIn("prefix:[path]", sanitized_models)
+        self.assertIn("custom:[path]", sanitized_models)
+        self.assertIn("foo[path]", sanitized_models)
+
+    def test_r190_p2_2_single_quote_model_recommendation_preserves_shlex_integrity(self) -> None:
+        import shlex
+
+        quote_model = "'" * 160
+        records = [
+            self._make_record(source="claude", model=quote_model, day="2026-12-24", inp=500, out=100),
+        ]
+        with mock.patch("tokens_cli.readers.read_all", return_value=records):
+            res = mcp_server._tool_pricing_status(
+                {"include_coverage": True, "sources": ["claude"], "timezone": "UTC"},
+                now=self.now_dt,
+            )
+
+        recs = res["coverage"]["recommendations"]
+        override_recs = [r for r in recs if r.get("kind") == "set_override"]
+        search_recs = [r for r in recs if r.get("kind") == "search_catalog"]
+        self.assertEqual(len(override_recs), 1)
+        self.assertEqual(len(search_recs), 1)
+        for rec in (override_recs[0], search_recs[0]):
+            cmd = rec["command"]
+            self.assertLessEqual(len(cmd), mcp_server.MAX_COVERAGE_CMD_LEN)
+            argv = shlex.split(cmd)
+            self.assertIn(quote_model, argv)
+        override_argv = shlex.split(override_recs[0]["command"])
+        self.assertIn("--input", override_argv)
+        self.assertIn("--output", override_argv)
 
 
 if __name__ == "__main__":
