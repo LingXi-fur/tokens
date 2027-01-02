@@ -45,6 +45,12 @@ COMMAND_PRESETS: dict[str, tuple[str, ...]] = {
     "setup_doctor_json": ("setup", "doctor", "--json"),
     "watch_compact_once": ("watch", "--demo", "--once", "--compact"),
 }
+# `tokens budget check --forecast --demo` returns documented threshold exit codes
+# (0=ok, 10=warn, 11=over) depending on day-of-month pacing against the demo budget,
+# while real CLI/runtime failures still exit 1 or 2.
+PRESET_ALLOWED_EXIT_CODES: dict[str, tuple[int, ...]] = {
+    "budget_check_forecast_demo": (0, 10, 11),
+}
 
 _MIN_RUNS = 1
 _MAX_RUNS = 20
@@ -307,7 +313,12 @@ def _run_probe(
     cwd: Path,
     report_path: Path,
     top_imports_limit: int,
+    allowed_rcs: tuple[int, ...] = (0,),
 ) -> tuple[int, int, float | None, list[dict[str, Any]]]:
+    try:
+        report_path.unlink()
+    except FileNotFoundError:
+        pass
     proc = subprocess.run(
         [sys.executable, "-X", "importtime", "-c", _PROBE_SCRIPT, str(report_path), *args],
         cwd=str(cwd),
@@ -320,7 +331,7 @@ def _run_probe(
         timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
-    if proc.returncode != 0:
+    if proc.returncode not in allowed_rcs:
         return proc.returncode, 0, None, []
     if not report_path.is_file():
         return 1, 0, None, []
@@ -329,6 +340,8 @@ def _run_probe(
         rc = int(lines[0].strip(), 10)
         modules_count = int(lines[1].strip(), 10)
     except (IndexError, ValueError):
+        return 1, 0, None, []
+    if rc != proc.returncode:
         return 1, 0, None, []
     raw_rss = lines[2] if len(lines) > 2 else ""
     peak_rss_mb = _peak_rss_mb_from_probe(raw_rss)
@@ -822,18 +835,19 @@ def main(argv: list[str] | None = None) -> int:
         results: list[dict[str, Any]] = []
         for preset in selected:
             cmd_args = COMMAND_PRESETS[preset]
+            allowed_rcs = PRESET_ALLOWED_EXIT_CODES.get(preset, (0,))
             samples: list[float] = []
             for _ in range(runs):
                 rc, elapsed_ms = _run_timing_sample(cmd_args, env, home_dir)
-                if rc != 0:
+                if rc not in allowed_rcs:
                     print(f"error: preset '{preset}' exited with code {rc}", file=sys.stderr)
                     return 1
                 samples.append(elapsed_ms)
 
             probe_rc, modules_count, peak_rss_mb, top_imports = _run_probe(
-                cmd_args, env, home_dir, report_path, top_imports_limit
+                cmd_args, env, home_dir, report_path, top_imports_limit, allowed_rcs
             )
-            if probe_rc != 0:
+            if probe_rc not in allowed_rcs:
                 print(
                     f"error: probe for preset '{preset}' exited with code {probe_rc}",
                     file=sys.stderr,
@@ -844,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
                 "name": preset,
                 "args": list(cmd_args),
                 "command": "tokens " + " ".join(cmd_args),
-                "exit_code": 0,
+                "exit_code": int(probe_rc),
                 "runs_ms": samples,
                 "min_ms": min(samples),
                 "median_ms": round(float(statistics.median(samples)), 3),
