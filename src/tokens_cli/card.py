@@ -592,10 +592,11 @@ def build_summary(records, since, until, *, demo=False):
         b_parts, uncertain = readers.billing_view(record)
         if not uncertain and len(b_parts) >= 3:
             b_cr = max(0, int(b_parts[2] or 0))
-            model_rates = rates_table.get(raw_model)
+            model_rates = outcomes._record_rates(record, rates_table)
             if (
                 b_cr > 0
                 and model_rates is not None
+                and len(model_rates) >= 3
                 and model_rates[0] is not None
                 and model_rates[2] is not None
             ):

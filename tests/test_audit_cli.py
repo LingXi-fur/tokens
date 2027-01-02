@@ -4440,6 +4440,83 @@ class AuditCacheRoiCliTests(unittest.TestCase):
             self.assertNotIn("ccr", out_ra)
             self.assertNotIn("glm-5.4", out_ra)
 
+    def test_extract_priced_record_and_cache_efficiency_unified_record_rates(self):
+        import tempfile
+        from decimal import Decimal
+        from tokens_cli import config, outcomes, pricing_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache_dir = config.CACHE_DIR
+            config.CACHE_DIR = tmp
+            outcomes._reference_rates._catalog_sig = None
+            outcomes._reference_rates._cache = None
+            outcomes._reference_rates._gemini_alias_keys = frozenset()
+            try:
+                pricing_catalog.save_catalog({
+                    "schema": 1,
+                    "updated_at": "2026-12-26T00:00:00Z",
+                    "sources": ["litellm", "openrouter"],
+                    "prices": {
+                        "gpt-bare-only": {
+                            "vendor": "openai",
+                            "rates": ["2", "8", "0.2", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "deepseek/deepseek-v4.1-flash-free": {
+                            "vendor": "deepseek",
+                            "rates": ["0.5", "2", "0.05", "", ""],
+                            "catalog": "openrouter",
+                            "catalog_label": "OpenRouter",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (OpenRouter)",
+                        },
+                        "gemini-4-alias": {
+                            "vendor": "gemini",
+                            "rates": ["1.5", "7.5", "0.15", "", "7.5"],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "LiteLLM alias → gemini/gemini-base",
+                        },
+                    },
+                }, cache_dir=tmp)
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                rates_now = outcomes._reference_rates()
+
+                day = "2026-12-26"
+                rec_neon = {**_make_record(ts=f"{day}T10:00:00Z", day=day, source="antigravity", model="gemini-4-neon-s", inp=1_000_000, cache_read=1_000_000), "neon_reference": True}
+                rec_hyd = {**_make_record(ts=f"{day}T10:01:00Z", day=day, source="antigravity", model="gemini-4-hydrogen-tiered-high", inp=1_000_000, cache_read=1_000_000), "hydrogen_reference": True}
+                rec_zen = {**_make_record(ts=f"{day}T10:02:00Z", day=day, source="opencode", model="deepseek-v4.1-flash-free", inp=1_000_000, cache_read=1_000_000), "zen_free": True}
+                rec_bare = _make_record(ts=f"{day}T10:03:00Z", day=day, source="codex", model="openai/gpt-bare-only", inp=1_000_000, cache_read=1_000_000)
+                rec_blk = _make_record(ts=f"{day}T10:04:00Z", day=day, source="opencode", model="gemini-4-alias", inp=1_000_000, cache_read=1_000_000)
+
+                self.assertEqual(Decimal("3.15"), audit_core._extract_priced_record(rec_neon, rates_now)[2])
+                self.assertEqual(Decimal("1.575"), audit_core._extract_priced_record(rec_hyd, rates_now)[2])
+                self.assertEqual(Decimal("0"), audit_core._extract_priced_record(rec_zen, rates_now)[2])
+                self.assertEqual(Decimal("2.2"), audit_core._extract_priced_record(rec_bare, rates_now)[2])
+                self.assertIsNone(audit_core._extract_priced_record(rec_blk, rates_now)[2])
+
+                eff = audit_core.analyze_cache_efficiency(
+                    [rec_neon, rec_hyd, rec_zen, rec_bare, rec_blk], rates_table=rates_now,
+                )
+                self.assertEqual(4, eff["priced_records"])
+                self.assertEqual(1, eff["unpriced_records"])
+                # neon $2.85 + hyd $1.425 + zen $0 + bare $1.80 = $6.075
+                self.assertAlmostEqual(6.075, eff["overall"]["gross_read_savings_usd"], places=6)
+                # rates_table=None must remain strictly unpriced even for zen_free/neon_reference.
+                eff_none = audit_core.analyze_cache_efficiency([rec_neon, rec_zen], rates_table=None)
+                self.assertEqual(0, eff_none["priced_records"])
+                self.assertEqual(2, eff_none["unpriced_records"])
+            finally:
+                config.CACHE_DIR = orig_cache_dir
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                outcomes._reference_rates._gemini_alias_keys = frozenset()
+
 
 if __name__ == "__main__":
     unittest.main()

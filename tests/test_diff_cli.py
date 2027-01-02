@@ -428,6 +428,81 @@ class DiffCliEntrypointTests(unittest.TestCase):
         self.assertEqual(0, zh_help.returncode, zh_help.stderr)
         self.assertIn("对比本期与上一等长周期", zh_help.stdout)
 
+    def test_bucket_cost_and_build_diff_unified_record_rates_and_backward_compat(self):
+        import tempfile
+        from decimal import Decimal
+        from tokens_cli import outcomes, pricing_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache_dir = config.CACHE_DIR
+            config.CACHE_DIR = tmp
+            outcomes._reference_rates._catalog_sig = None
+            outcomes._reference_rates._cache = None
+            outcomes._reference_rates._gemini_alias_keys = frozenset()
+            try:
+                pricing_catalog.save_catalog({
+                    "schema": 1,
+                    "updated_at": "2026-12-26T00:00:00Z",
+                    "sources": ["litellm"],
+                    "prices": {
+                        "gpt-bare-only": {
+                            "vendor": "openai",
+                            "rates": ["2", "8", "", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "gemini-4-alias": {
+                            "vendor": "gemini",
+                            "rates": ["1.5", "7.5", "", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "LiteLLM alias → gemini/gemini-base",
+                        },
+                    },
+                }, cache_dir=tmp)
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                rates_now = outcomes._reference_rates()
+
+                # Legacy string-key fallback uses outcomes._record_rates (reverse bare ok, unsourced gemini alias blocked, None/plain dict safe).
+                self.assertEqual(
+                    Decimal("2"),
+                    diff_cli._bucket_cost({"priced_parts": {"openai/gpt-bare-only": [1_000_000, 0, 0, 0, 0]}}, rates_now),
+                )
+                self.assertEqual(
+                    Decimal("0"),
+                    diff_cli._bucket_cost({"priced_parts": {"gemini-4-alias": [1_000_000, 0, 0, 0, 0]}}, rates_now),
+                )
+                self.assertEqual(
+                    Decimal("0"),
+                    diff_cli._bucket_cost({"priced_parts": {"openai/gpt-bare-only": [1_000_000, 0, 0, 0, 0]}}, None),
+                )
+                self.assertEqual(
+                    Decimal("5"),
+                    diff_cli._bucket_cost(
+                        {"priced_parts": {"custom-plain": [1_000_000, 0, 0, 0, 0]}},
+                        {"custom-plain": [Decimal("5"), Decimal("10"), None, None, None]},
+                    ),
+                )
+                # Full build_diff with neon_reference + zen_free + LiteLLM blocked record.
+                day = "2026-12-26"
+                recs = [
+                    {**_make_record(ts=f"{day}T10:00:00Z", day=day, source="antigravity", model="gemini-4-neon-s", inp=1_000_000), "neon_reference": True},
+                    {**_make_record(ts=f"{day}T10:05:00Z", day=day, source="opencode", model="deepseek-v4.1-flash-free", inp=1_000_000), "zen_free": True},
+                    _make_record(ts=f"{day}T10:10:00Z", day=day, source="opencode", model="gemini-4-alias", inp=500_000),
+                ]
+                rep = diff_cli.build_diff(recs, period="day", today=date(2026, 12, 26), tz_name="UTC")
+                self.assertAlmostEqual(3.0, rep["metrics"]["cost_usd"]["current"], places=6)
+                self.assertEqual(500_000, rep["metrics"]["unpriced_tokens"]["current"])
+            finally:
+                config.CACHE_DIR = orig_cache_dir
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                outcomes._reference_rates._gemini_alias_keys = frozenset()
+
 
 if __name__ == "__main__":
     unittest.main()

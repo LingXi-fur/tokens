@@ -330,12 +330,18 @@ def _add_record(
 
 
 def _bucket_cost(bucket: Dict[str, Any], rates_table: Optional[Dict[str, Any]] = None) -> Decimal:
+    from . import outcomes
+
     total = Decimal(0)
     for key, part_sums in bucket["priced_parts"].items():
         if isinstance(key, tuple) and len(key) == 2:
             _model, rates = key
+        elif rates_table is None:
+            rates = None
+        elif isinstance(key, dict):
+            rates = outcomes._record_rates(key, rates_table)
         else:
-            rates = rates_table.get(key) if rates_table else None
+            rates = outcomes._record_rates({"model": key}, rates_table)
         if not rates:
             continue
         amount = sum(

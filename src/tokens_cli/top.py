@@ -154,8 +154,17 @@ def _price_buckets(priced_buckets, rates_table):
     """Compute exact USD cost per model from accumulated integer part sums."""
     model_costs = {}
     million = Decimal(1_000_000)
-    for model, part_sums in priced_buckets.items():
-        rates = rates_table.get(model)
+    for key, part_sums in priced_buckets.items():
+        if isinstance(key, tuple) and len(key) == 2:
+            model, rates = key
+        else:
+            model = key.get("model") if isinstance(key, dict) else key
+            if rates_table is None:
+                rates = None
+            elif isinstance(key, dict):
+                rates = outcomes._record_rates(key, rates_table)
+            else:
+                rates = outcomes._record_rates({"model": key}, rates_table)
         if not rates:
             continue
         amount = sum(
@@ -230,14 +239,15 @@ def build_top(records, since=None, until=None, limit=DEFAULT_LIMIT,
 
         range_tokens += total
         range_cache_read += cache_read
-        if parts is None:
+        if parts is None or rates is None:
             range_unpriced_tokens += total
             if model:
                 range_unpriced_models.add(model)
         else:
-            bucket = range_priced_buckets.get(model)
+            pb_key = (model, tuple(rates))
+            bucket = range_priced_buckets.get(pb_key)
             if bucket is None:
-                range_priced_buckets[model] = list(parts)
+                range_priced_buckets[pb_key] = list(parts)
             else:
                 for i, part in enumerate(parts):
                     bucket[i] += part
@@ -279,12 +289,13 @@ def build_top(records, since=None, until=None, limit=DEFAULT_LIMIT,
         if model:
             entry["model_tokens"][model] = entry["model_tokens"].get(model, 0) + total
 
-        if parts is None:
+        if parts is None or rates is None:
             entry["unpriced_tokens"] += total
         else:
-            s_bucket = entry["priced_buckets"].get(model)
+            pb_key = (model, tuple(rates))
+            s_bucket = entry["priced_buckets"].get(pb_key)
             if s_bucket is None:
-                entry["priced_buckets"][model] = list(parts)
+                entry["priced_buckets"][pb_key] = list(parts)
             else:
                 for i, part in enumerate(parts):
                     s_bucket[i] += part

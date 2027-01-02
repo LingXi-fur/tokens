@@ -3741,6 +3741,71 @@ class DoctorPathsCliTests(unittest.TestCase):
             )
             self.assertEqual(0, res.returncode, res.stderr)
 
+    def test_ccr_model_builtin_priced_uses_unified_record_rates(self):
+        from decimal import Decimal
+        from tokens_cli import config, outcomes, pricing_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache_dir = config.CACHE_DIR
+            config.CACHE_DIR = tmp
+            outcomes._reference_rates._catalog_sig = None
+            outcomes._reference_rates._cache = None
+            outcomes._reference_rates._gemini_alias_keys = frozenset()
+            try:
+                pricing_catalog.save_catalog({
+                    "schema": 1,
+                    "updated_at": "2026-12-26T00:00:00Z",
+                    "sources": ["litellm"],
+                    "prices": {
+                        "gpt-bare-only": {
+                            "vendor": "openai",
+                            "rates": ["2", "8", "0.2", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "gemini-4-alias": {
+                            "vendor": "gemini",
+                            "rates": ["1.5", "7.5", "0.15", "", "7.5"],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "LiteLLM alias → gemini/gemini-base",
+                        },
+                    },
+                }, cache_dir=tmp)
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                rates_now = outcomes._reference_rates(include_overrides=False)
+
+                # Reverse first-party bare catalog lookup succeeds for CCR when used slots are covered.
+                self.assertTrue(doctor._ccr_model_builtin_priced(
+                    {"model": "openai/gpt-bare-only", "input": 100, "output": 50, "cache_read": 20, "cache_write": 0},
+                    rates_now,
+                ))
+                # Missing cache_write rate still returns False when cache_write > 0.
+                self.assertFalse(doctor._ccr_model_builtin_priced(
+                    {"model": "openai/gpt-bare-only", "input": 100, "output": 50, "cache_write": 10},
+                    rates_now,
+                ))
+                # LiteLLM gemini/ alias is blocked for CCR source (non-Google).
+                self.assertFalse(doctor._ccr_model_builtin_priced(
+                    {"model": "gemini-4-alias", "input": 100, "output": 50},
+                    rates_now,
+                ))
+                # Plain dict & None rates_table remain backward compatible.
+                self.assertTrue(doctor._ccr_model_builtin_priced(
+                    {"model": "custom-ccr", "input": 100, "output": 50},
+                    {"custom-ccr": [Decimal("1"), Decimal("2"), None, None, None]},
+                ))
+                self.assertFalse(doctor._ccr_model_builtin_priced({"model": "claude-opus-5.5", "input": 100}, None))
+            finally:
+                config.CACHE_DIR = orig_cache_dir
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                outcomes._reference_rates._gemini_alias_keys = frozenset()
+
 
 if __name__ == "__main__":
     unittest.main()

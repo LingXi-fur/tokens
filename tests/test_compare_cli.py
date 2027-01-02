@@ -4882,6 +4882,95 @@ class CompareMixCliTests(unittest.TestCase):
         self.assertEqual(parsed["schema"], compare_cli.MODEL_MIX_SCHEMA)
         self.assertEqual(parsed["status"], "ok")
 
+    def test_simulate_model_mix_actual_record_rates_vs_target_replay(self):
+        from tokens_cli import config, outcomes, pricing_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache_dir = config.CACHE_DIR
+            config.CACHE_DIR = tmp
+            outcomes._reference_rates._catalog_sig = None
+            outcomes._reference_rates._cache = None
+            outcomes._reference_rates._gemini_alias_keys = frozenset()
+            try:
+                pricing_catalog.save_catalog({
+                    "schema": 1,
+                    "updated_at": "2026-12-26T00:00:00Z",
+                    "sources": ["litellm", "openrouter"],
+                    "prices": {
+                        "gpt-bare-only": {
+                            "vendor": "openai",
+                            "rates": ["2", "8", "", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "deepseek/deepseek-v4.1-flash-free": {
+                            "vendor": "deepseek",
+                            "rates": ["0.5", "2", "", "", ""],
+                            "catalog": "openrouter",
+                            "catalog_label": "OpenRouter",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (OpenRouter)",
+                        },
+                        "gemini-4-alias": {
+                            "vendor": "gemini",
+                            "rates": ["1.5", "7.5", "", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "LiteLLM alias → gemini/gemini-base",
+                        },
+                    },
+                }, cache_dir=tmp)
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                rates_now = outcomes._reference_rates()
+
+                records = [
+                    {
+                        "source": "antigravity", "model": "gemini-4-neon-s", "neon_reference": True,
+                        "input": 1_000_000, "output": 0, "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "opencode", "model": "deepseek-v4.1-flash-free", "zen_free": True,
+                        "input": 1_000_000, "output": 0, "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "codex", "model": "openai/gpt-bare-only",
+                        "input": 1_000_000, "output": 0, "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "opencode", "model": "gemini-4-alias",
+                        "input": 1_000_000, "output": 0, "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                ]
+                # Injected _RatesTable preserves LiteLLM gating, zen_free, neon_reference, and reverse bare lookup.
+                rep = compare_cli.simulate_model_mix(
+                    records, {"openai/gpt-bare-only": 100}, rates_table=rates_now,
+                )
+                self.assertEqual(3, rep["actual_priced_records"])
+                self.assertEqual(1, rep["actual_unpriced_records"])
+                # Actual priced: neon $3 + zen $0 + bare $2 = $5.0; mix replays all 4M onto openai/gpt-bare-only ($8.0).
+                self.assertAlmostEqual(5.0, rep["actual_cost_usd"], places=6)
+                self.assertTrue(rep["mix_complete"])
+                self.assertAlmostEqual(8.0, rep["mix_cost_usd"], places=6)
+                # Target model name alone never inherits antigravity neon_reference or LiteLLM gemini/ alias.
+                rep_target_blocked = compare_cli.simulate_model_mix(
+                    records[:1], {"gemini-4-neon-s": 50, "gemini-4-alias": 50}, rates_table=rates_now,
+                )
+                self.assertFalse(rep_target_blocked["mix_complete"])
+                self.assertTrue(all(not row["priced"] for row in rep_target_blocked["allocations"]))
+            finally:
+                config.CACHE_DIR = orig_cache_dir
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                outcomes._reference_rates._gemini_alias_keys = frozenset()
+
 
 if __name__ == "__main__":
     unittest.main()

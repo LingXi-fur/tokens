@@ -340,13 +340,20 @@ def _resolve_window(
 
 
 def _price_buckets(
-    priced_buckets: Dict[str, List[int]],
-    rates_table: Dict[str, Tuple[Optional[Decimal], ...]],
+    priced_buckets: Dict[Any, List[int]],
+    rates_table: Optional[Dict[str, Tuple[Optional[Decimal], ...]]] = None,
 ) -> Decimal:
     million = Decimal(1_000_000)
     total = Decimal(0)
-    for model, part_sums in priced_buckets.items():
-        rates = rates_table.get(model)
+    for key, part_sums in priced_buckets.items():
+        if isinstance(key, tuple) and len(key) == 2:
+            _model, rates = key
+        elif rates_table is None:
+            rates = None
+        elif isinstance(key, dict):
+            rates = outcomes._record_rates(key, rates_table)
+        else:
+            rates = outcomes._record_rates({"model": key}, rates_table)
         if not rates:
             continue
         for part, rate in zip(part_sums, rates):
@@ -462,16 +469,17 @@ def build_projects(
         total_calls += 1
         total_cache_read += cache_read
 
-        parts, _rates = outcomes._model_rates(record, rates_table)
-        if parts is None:
+        parts, resolved_rates = outcomes._model_rates(record, rates_table)
+        if parts is None or resolved_rates is None:
             entry["unpriced_tokens"] += total
             total_unpriced_tokens += total
         else:
             entry["priced_calls"] += 1
             total_priced_calls += 1
-            pb = entry["priced_buckets"].get(raw_model)
+            pb_key = (raw_model, tuple(resolved_rates))
+            pb = entry["priced_buckets"].get(pb_key)
             if pb is None:
-                entry["priced_buckets"][raw_model] = list(parts)
+                entry["priced_buckets"][pb_key] = list(parts)
             else:
                 for i, part in enumerate(parts):
                     pb[i] += part

@@ -4966,6 +4966,7 @@ def _sanitize_mix_rate_slot(raw: Any) -> Optional[Decimal]:
 
 def _sanitize_injected_rates_table(rates_table: Any) -> Dict[str, List[Optional[Decimal]]]:
     from collections.abc import Mapping
+    from . import outcomes
 
     if not isinstance(rates_table, Mapping):
         raise ValueError("invalid rates_table: expected mapping or None")
@@ -4976,6 +4977,29 @@ def _sanitize_injected_rates_table(rates_table: Any) -> Dict[str, List[Optional[
         if len(raw_rates) != len(PART_NAMES):
             continue
         cleaned[model_key] = [_sanitize_mix_rate_slot(slot) for slot in raw_rates]
+    if isinstance(rates_table, outcomes._RatesTable):
+        cleaned_bare: Dict[str, Tuple[str, List[Optional[Decimal]], bool]] = {}
+        for bare_key, entry in rates_table.catalog_bare_entries.items():
+            if (
+                isinstance(bare_key, str)
+                and isinstance(entry, tuple)
+                and len(entry) == 3
+                and isinstance(entry[0], str)
+                and isinstance(entry[1], (list, tuple))
+                and len(entry[1]) == len(PART_NAMES)
+            ):
+                cleaned_bare[bare_key] = (
+                    entry[0],
+                    [_sanitize_mix_rate_slot(slot) for slot in entry[1]],
+                    bool(entry[2]),
+                )
+        return outcomes._RatesTable(
+            cleaned,
+            override_keys=rates_table.override_keys & cleaned.keys(),
+            catalog_keys=rates_table.catalog_keys & cleaned.keys(),
+            gemini_alias_keys=rates_table.gemini_alias_keys & cleaned.keys(),
+            catalog_bare_entries=cleaned_bare,
+        )
     return cleaned
 
 
@@ -5180,7 +5204,9 @@ def simulate_model_mix(
         alloc_bucket["total"] = sum(alloc_bucket.values())
 
         if use_injected:
-            rates: Optional[List[Optional[Decimal]]] = active_rates.get(model_name)
+            rates: Optional[List[Optional[Decimal]]] = outcomes._record_rates(
+                {"model": model_name}, active_rates,
+            )
         else:
             rates, _rate_source, _vendor = _resolve_model_rates(
                 model_name, active_rates, builtin_rates, builtin_entries, catalog,
