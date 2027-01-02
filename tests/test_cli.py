@@ -4849,5 +4849,230 @@ class PerCommandHelpTests(unittest.TestCase):
             config.TZ = orig_tz
 
 
+class UnifiedRecordRatesDownstreamTests(unittest.TestCase):
+    """Regression coverage for line, export_cli, and top reusing outcomes._record_rates."""
+
+    def test_line_export_and_top_honor_evidence_flags_and_litellm_gating(self):
+        from datetime import date, datetime, timezone
+        from decimal import Decimal
+        from tokens_cli import dashboard_payload, export_cli, line, outcomes, pricing_catalog, top
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache_dir = config.CACHE_DIR
+            config.CACHE_DIR = tmp
+            outcomes._reference_rates._catalog_sig = None
+            outcomes._reference_rates._cache = None
+            outcomes._reference_rates._gemini_alias_keys = frozenset()
+            try:
+                pricing_catalog.save_catalog({
+                    "schema": 1,
+                    "updated_at": "2026-12-26T00:00:00Z",
+                    "sources": ["litellm", "openrouter"],
+                    "prices": {
+                        "gpt-bare-only": {
+                            "vendor": "openai",
+                            "rates": ["2", "8", "0.2", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "deepseek/deepseek-v4.1-flash-free": {
+                            "vendor": "deepseek",
+                            "rates": ["0.5", "2", "0.05", "", ""],
+                            "catalog": "openrouter",
+                            "catalog_label": "OpenRouter",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (OpenRouter)",
+                        },
+                        "gemini-4-alias": {
+                            "vendor": "gemini",
+                            "rates": ["1.5", "7.5", "0.15", "", "7.5"],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "LiteLLM alias → gemini/gemini-base",
+                        },
+                    },
+                }, cache_dir=tmp)
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+
+                day = "2026-12-26"
+                records = [
+                    {
+                        "source": "antigravity", "model": "gemini-4-neon-s", "neon_reference": True,
+                        "date": day, "ts": f"{day}T10:00:00Z", "session": "aaaa1111-neon",
+                        "cwd": "/synthetic/neon", "input": 1_000_000, "output": 0,
+                        "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "antigravity", "model": "gemini-4-hydrogen-tiered-high", "hydrogen_reference": True,
+                        "date": day, "ts": f"{day}T10:05:00Z", "session": "bbbb2222-hyd",
+                        "cwd": "/synthetic/hyd", "input": 1_000_000, "output": 0,
+                        "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "opencode", "model": "deepseek-v4.1-flash-free", "zen_free": True,
+                        "date": day, "ts": f"{day}T10:10:00Z", "session": "cccc3333-zen",
+                        "cwd": "/synthetic/zen", "input": 1_000_000, "output": 0,
+                        "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "codex", "model": "openai/gpt-bare-only",
+                        "date": day, "ts": f"{day}T10:15:00Z", "session": "dddd4444-bare",
+                        "cwd": "/synthetic/bare", "input": 1_000_000, "output": 0,
+                        "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                    {
+                        "source": "opencode", "model": "gemini-4-alias",
+                        "date": day, "ts": f"{day}T10:20:00Z", "session": "eeee5555-blk",
+                        "cwd": "/synthetic/blk", "input": 1_000_000, "output": 0,
+                        "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                        "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                    },
+                ]
+                # Expected priced total: $3 + $1.50 + $0 + $2 = $6.50 (gemini-4-alias blocked on opencode)
+                payload = dashboard_payload.build_payload(
+                    records, since=day, until=day,
+                    sources=["antigravity", "opencode", "codex"],
+                    generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                    session_titles={}, include_quota=False,
+                )
+                cost_usd, _top_src, _top_share, unpriced_share, _month_usd = line._compute_cost_and_sources(payload, day)
+                self.assertAlmostEqual(6.5, cost_usd, places=6)
+                self.assertAlmostEqual(0.2, unpriced_share, places=4)
+                # Hidden model_entry stays None in _price_cost_row.
+                rates_now = outcomes._reference_rates()
+                self.assertIsNone(
+                    line._price_cost_row(
+                        {"source": "antigravity", "model": "gemini-4-neon-s", "neon_reference": True, "hidden": True},
+                        [1_000_000, 0, 0, 0, 0], False, [0, 1, 2, 3, 4], rates_now, Decimal,
+                    )
+                )
+                sess = line.summarize_session_costs(records, since=day, until=day)
+                self.assertEqual(3.0, sess["aaaa1111-neon"]["cost_usd"])
+                self.assertEqual(1.5, sess["bbbb2222-hyd"]["cost_usd"])
+                self.assertEqual(0.0, sess["cccc3333-zen"]["cost_usd"])
+                self.assertEqual(2.0, sess["dddd4444-bare"]["cost_usd"])
+                self.assertIsNone(sess["eeee5555-blk"]["cost_usd"])
+                self.assertEqual({}, line.summarize_session_costs(records, since=day, until=day, anonymize=True))
+
+                # export_cli cost + anonymize + plain dict compatibility
+                cost_rows = export_cli.build_cost_rows(records, since=day, until=day)
+                by_pair = {(r["source"], r["model"]): r for r in cost_rows if r["row_type"] == "entry"}
+                self.assertEqual("3", by_pair[("antigravity", "gemini-4-neon-s")]["estimated_cost"])
+                self.assertEqual("1.5", by_pair[("antigravity", "gemini-4-hydrogen-tiered-high")]["estimated_cost"])
+                self.assertEqual("0", by_pair[("opencode", "deepseek-v4.1-flash-free")]["estimated_cost"])
+                self.assertEqual("2", by_pair[("codex", "openai/gpt-bare-only")]["estimated_cost"])
+                self.assertEqual("pending", by_pair[("opencode", "gemini-4-alias")]["status"])
+                self.assertIsNone(by_pair[("opencode", "gemini-4-alias")]["input_rate"])
+                anon_cost_rows = export_cli.build_cost_rows(records, since=day, until=day, anonymize=True)
+                self.assertTrue(any(r["row_type"] == "summary" and r["priced_subtotal"] == "6.5" for r in anon_cost_rows))
+
+                # top.build_top + legacy _price_buckets compatibility
+                top_rep = top.build_top(records, since=day, until=day, limit=10, today=date(2026, 12, 26))
+                self.assertAlmostEqual(6.5, top_rep["totals"]["cost_usd"], places=6)
+                self.assertEqual(1_000_000, top_rep["totals"]["unpriced_tokens"])
+                self.assertEqual(
+                    {"custom": Decimal("4")},
+                    top._price_buckets(
+                        {"custom": [1_000_000, 0, 0, 0, 0]},
+                        {"custom": [Decimal("4"), Decimal("8"), None, None, None]},
+                    ),
+                )
+                # Non-Mapping rates_table degrades cleanly to unpriced without raising.
+                self.assertIsNone(
+                    line._price_cost_row(
+                        {"source": "claude", "model": "claude-opus-5.5", "hidden": False},
+                        [1_000_000, 0, 0, 0, 0], False, [0, 1, 2, 3, 4], 123, Decimal,
+                    )
+                )
+                self.assertEqual({}, top._price_buckets({"custom": [1_000_000, 0, 0, 0, 0]}))
+                self.assertEqual({}, top._price_buckets({"custom": [1_000_000, 0, 0, 0, 0]}, 123))
+
+                # P1-2: Unanimous evidence in export_cli.build_cost_rows must revoke neon_reference
+                # when a same-bucket uncertain=True or bad_total record lacks the flag (both orders),
+                # matching dashboard_payload + line.summarize_snapshot.
+                neon_good = records[0]
+                neon_uncertain = {
+                    "source": "antigravity", "model": "gemini-4-neon-s",
+                    "date": day, "ts": f"{day}T10:30:00Z", "session": "ffff6666-unc",
+                    "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": 500,
+                    "billing": {"v": 1, "uncertain": True, "parts": [0, 0, 0, 0, 0]},
+                }
+                neon_bad_total = {
+                    "source": "antigravity", "model": "gemini-4-neon-s",
+                    "date": day, "ts": f"{day}T10:31:00Z", "session": "ffff7777-bad",
+                    "input": 100, "output": 0, "cache_read": 0, "cache_write": 0, "total": -1,
+                    "billing": {"v": 1, "uncertain": False, "parts": [100, 0, 0, 0, 0]},
+                }
+                for pair in (
+                    [neon_good, neon_uncertain],
+                    [neon_uncertain, neon_good],
+                    [neon_good, neon_bad_total],
+                    [neon_bad_total, neon_good],
+                ):
+                    dp_mix = dashboard_payload.build_payload(
+                        pair, since=day, until=day, sources=["antigravity"],
+                        generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                        session_titles={}, include_quota=False,
+                    )
+                    self.assertNotIn("neon_reference", dp_mix["cost"]["models"][0])
+                    self.assertIsNone(line.summarize_snapshot(dp_mix)["cost_usd"])
+                    exp_entries = [r for r in export_cli.build_cost_rows(pair, since=day, until=day) if r["row_type"] == "entry"]
+                    self.assertEqual(1, len(exp_entries))
+                    self.assertEqual("pending", exp_entries[0]["status"])
+                    self.assertIsNone(exp_entries[0]["estimated_cost"])
+                    self.assertIsNone(exp_entries[0]["input_rate"])
+
+                # P2-2: anonymize=True must ignore local pricing-overrides-v1.json in line, export_cli, and top.
+                from tokens_cli import pricing_overrides
+                pricing_overrides.set_override(
+                    "claude-opus-5.5", input_rate="9.99", output_rate="20", cache_dir=tmp,
+                )
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                opus_rec = {
+                    "source": "claude", "model": "claude-opus-5.5",
+                    "date": day, "ts": f"{day}T11:00:00Z", "session": "99990000-opus",
+                    "cwd": "/synthetic/opus", "input": 1_000_000, "output": 0,
+                    "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                    "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                }
+                dp_normal = dashboard_payload.build_payload(
+                    [opus_rec], since=day, until=day, sources=["claude"], anonymize=False,
+                    generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                    session_titles={}, include_quota=False,
+                )
+                dp_anon = dashboard_payload.build_payload(
+                    [opus_rec], since=day, until=day, sources=["claude"], anonymize=True,
+                    generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                    session_titles={}, include_quota=False,
+                )
+                self.assertAlmostEqual(9.99, line.summarize_snapshot(dp_normal)["cost_usd"], places=6)
+                self.assertAlmostEqual(4.0, line.summarize_snapshot(dp_anon)["cost_usd"], places=6)
+
+                self.assertEqual("9.99", export_cli.build_daily_rows([opus_rec], since=day, until=day, anonymize=False)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_daily_rows([opus_rec], since=day, until=day, anonymize=True)[0]["estimated_cost"])
+                self.assertEqual("9.99", export_cli.build_cost_rows([opus_rec], since=day, until=day, anonymize=False)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_cost_rows([opus_rec], since=day, until=day, anonymize=True)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_cost_rows([opus_rec], since=day, until=day, anonymize=True)[0]["input_rate"])
+                self.assertEqual("9.99", export_cli.build_session_rows([opus_rec], since=day, until=day, anonymize=False)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_session_rows([opus_rec], since=day, until=day, anonymize=True)[0]["estimated_cost"])
+
+                self.assertAlmostEqual(9.99, top.build_top([opus_rec], since=day, until=day, anonymize=False, today=date(2026, 12, 26))["totals"]["cost_usd"], places=6)
+                self.assertAlmostEqual(4.0, top.build_top([opus_rec], since=day, until=day, anonymize=True, today=date(2026, 12, 26))["totals"]["cost_usd"], places=6)
+            finally:
+                config.CACHE_DIR = orig_cache_dir
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                outcomes._reference_rates._gemini_alias_keys = frozenset()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -316,6 +316,88 @@ class ProjectsCliTests(unittest.TestCase):
             self.assertNotIn("ccr", anon_buf.getvalue())
             self.assertNotIn("glm-5.4", anon_buf.getvalue())
 
+    def test_build_projects_and_price_buckets_honor_unified_record_rates(self):
+        import tempfile
+        from decimal import Decimal
+        from tokens_cli import config, outcomes, pricing_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_cache_dir = config.CACHE_DIR
+            config.CACHE_DIR = tmp
+            outcomes._reference_rates._catalog_sig = None
+            outcomes._reference_rates._cache = None
+            outcomes._reference_rates._gemini_alias_keys = frozenset()
+            try:
+                pricing_catalog.save_catalog({
+                    "schema": 1,
+                    "updated_at": "2026-12-26T00:00:00Z",
+                    "sources": ["litellm", "openrouter"],
+                    "prices": {
+                        "gpt-bare-only": {
+                            "vendor": "openai",
+                            "rates": ["2", "8", "0.2", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "deepseek/deepseek-v4.1-flash-free": {
+                            "vendor": "deepseek",
+                            "rates": ["0.5", "2", "", "", ""],
+                            "catalog": "openrouter",
+                            "catalog_label": "OpenRouter",
+                            "date": "2026-12-26",
+                            "tier": "Catalog rate (OpenRouter)",
+                        },
+                        "gemini-4-alias": {
+                            "vendor": "gemini",
+                            "rates": ["1.5", "7.5", "", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-26",
+                            "tier": "LiteLLM alias → gemini/gemini-base",
+                        },
+                    },
+                }, cache_dir=tmp)
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+
+                day = "2026-12-26"
+                ts = f"{day}T10:00:00Z"
+                records = [
+                    {**_rec(source="antigravity", model="gemini-4-neon-s", ts=ts, day=day, cwd="/synthetic/p-neon", inp=1_000_000, out=0, cr=0), "neon_reference": True},
+                    {**_rec(source="antigravity", model="gemini-4-hydrogen-tiered-high", ts=ts, day=day, cwd="/synthetic/p-hyd", inp=1_000_000, out=0, cr=0), "hydrogen_reference": True},
+                    {**_rec(source="opencode", model="deepseek-v4.1-flash-free", ts=ts, day=day, cwd="/synthetic/p-zen", inp=1_000_000, out=0, cr=0), "zen_free": True},
+                    _rec(source="codex", model="openai/gpt-bare-only", ts=ts, day=day, cwd="/synthetic/p-bare", inp=1_000_000, out=0, cr=0),
+                    _rec(source="opencode", model="gemini-4-alias", ts=ts, day=day, cwd="/synthetic/p-blk", inp=1_000_000, out=0, cr=0),
+                ]
+                rep = projects_cli.build_projects(records, since=day, until=day, tz_name="UTC")
+                by_proj = {p["project"]: p for p in rep["projects"]}
+                self.assertAlmostEqual(6.5, rep["totals"]["cost_usd"], places=6)
+                self.assertEqual(1_000_000, rep["totals"]["unpriced_tokens"])
+                self.assertAlmostEqual(3.0, by_proj["p-neon"]["cost_usd"], places=6)
+                self.assertAlmostEqual(1.5, by_proj["p-hyd"]["cost_usd"], places=6)
+                self.assertAlmostEqual(0.0, by_proj["p-zen"]["cost_usd"], places=6)
+                self.assertAlmostEqual(2.0, by_proj["p-bare"]["cost_usd"], places=6)
+                self.assertIsNone(by_proj["p-blk"]["cost_usd"])
+                # Legacy plain-dict and None calls stay backward compatible.
+                self.assertEqual(
+                    Decimal("4"),
+                    projects_cli._price_buckets(
+                        {"custom": [1_000_000, 0, 0, 0, 0]},
+                        {"custom": (Decimal("4"), Decimal("8"), None, None, None)},
+                    ),
+                )
+                self.assertEqual(
+                    Decimal("0"),
+                    projects_cli._price_buckets({"custom": [1_000_000, 0, 0, 0, 0]}, None),
+                )
+            finally:
+                config.CACHE_DIR = orig_cache_dir
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                outcomes._reference_rates._gemini_alias_keys = frozenset()
+
 
 if __name__ == "__main__":
     unittest.main()

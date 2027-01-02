@@ -1392,3 +1392,253 @@ class CrossEnginePricingParityTests(unittest.TestCase):
             outcomes.os, "stat", return_value=SimpleNamespace(st_mtime_ns=1, st_size=2),
         ):
             self.assertEqual((cat_path, 0, 1, 2), outcomes._file_signature(cat_path))
+
+    def test_wave70_all_cli_modules_unified_record_rates_parity(self) -> None:
+        from datetime import date
+        from decimal import Decimal
+        from tokens_cli import (
+            audit_cli,
+            audit_core,
+            card,
+            compare_cli,
+            dashboard_payload,
+            diff_cli,
+            doctor,
+            export_cli,
+            line,
+            outcomes,
+            projects_cli,
+            top,
+        )
+
+        catalog = {
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["litellm", "openrouter"],
+            "prices": {
+                "gpt-bare-only": {
+                    "vendor": "openai",
+                    "rates": ["2", "8", "0.2", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "deepseek/deepseek-v4.1-flash-free": {
+                    "vendor": "deepseek",
+                    "rates": ["0.5", "2", "0.05", "", ""],
+                    "catalog": "openrouter",
+                    "catalog_label": "OpenRouter",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (OpenRouter)",
+                },
+                "gemini-4-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "0.15", "", "7.5"],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+            },
+        }
+        pricing_catalog.save_catalog(catalog, cache_dir=self.cache_dir)
+        self._reset_rates_cache()
+
+        # 6 canonical records (1M input + 1M cache_read each unless noted):
+        # 1) neon_reference: input=$3 + cr=$0.15 = $3.15; cache savings = $2.85
+        # 2) hydrogen_reference: input=$1.50 + cr=$0.075 = $1.575; cache savings = $1.425
+        # 3) zen_free=True (beats OpenRouter $0.5/$0.05): cost=$0.00; cache savings = $0.00
+        # 4) reverse bare lookup (openai/gpt-bare-only): input=$2 + cr=$0.2 = $2.20; cache savings = $1.80
+        # 5) LiteLLM gemini/ alias on gemini (allowed): input=$1.50 + cr=$0.15 = $1.65; cache savings = $1.35
+        # 6) LiteLLM gemini/ alias on opencode (BLOCKED): unpriced ($0 cost, $0 cache savings, 2M unpriced)
+        # Total priced cost = 3.15 + 1.575 + 0 + 2.20 + 1.65 = $8.575
+        # Total cache savings = 2.85 + 1.425 + 0 + 1.80 + 1.35 = $7.425
+        day = "2026-12-26"
+        records = [
+            dict(
+                self._make_record("antigravity", "gemini-4-neon-s", neon_reference=True, parts=[1_000_000, 0, 1_000_000, 0, 0], day=day),
+                cwd="/synthetic/work/proj-neon",
+                session="11111111-neon",
+            ),
+            dict(
+                self._make_record("antigravity", "gemini-4-hydrogen-tiered-high", hydrogen_reference=True, parts=[1_000_000, 0, 1_000_000, 0, 0], day=day),
+                cwd="/synthetic/work/proj-hydrogen",
+                session="22222222-hydrogen",
+            ),
+            dict(
+                self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[1_000_000, 0, 1_000_000, 0, 0], day=day),
+                cwd="/synthetic/work/proj-zen",
+                session="33333333-zen",
+            ),
+            dict(
+                self._make_record("codex", "openai/gpt-bare-only", parts=[1_000_000, 0, 1_000_000, 0, 0], day=day),
+                cwd="/synthetic/work/proj-bare",
+                session="44444444-bare",
+            ),
+            dict(
+                self._make_record("gemini", "gemini-4-alias", parts=[1_000_000, 0, 1_000_000, 0, 0], day=day),
+                cwd="/synthetic/work/proj-gem-ok",
+                session="55555555-gem-ok",
+            ),
+            dict(
+                self._make_record("opencode", "gemini-4-alias", parts=[1_000_000, 0, 1_000_000, 0, 0], day=day),
+                cwd="/synthetic/work/proj-gem-blocked",
+                session="66666666-gem-blocked",
+            ),
+        ]
+        expected_total_cost = 8.575
+        expected_cache_savings = 7.425
+
+        # 1. line._compute_cost_and_sources (via real dashboard_payload) & line.summarize_session_costs
+        payload = dashboard_payload.build_payload(
+            records, since=day, until=day,
+            sources=["antigravity", "opencode", "codex", "gemini"],
+            generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+            session_titles={}, include_quota=False,
+        )
+        cost_usd, top_source, top_share, unpriced_share, month_cost_usd = line._compute_cost_and_sources(payload, day)
+        self.assertAlmostEqual(expected_total_cost, cost_usd, places=6)
+        self.assertAlmostEqual(expected_total_cost, month_cost_usd, places=6)
+        self.assertEqual("antigravity", top_source)
+        self.assertAlmostEqual(4.725 / expected_total_cost, top_share, places=4)
+        self.assertAlmostEqual(2_000_000 / 12_000_000, unpriced_share, places=4)
+
+        sess_costs = line.summarize_session_costs(records, since=day, until=day)
+        self.assertAlmostEqual(3.15, sess_costs["11111111-neon"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.575, sess_costs["22222222-hydrogen"]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.0, sess_costs["33333333-zen"]["cost_usd"], places=6)
+        self.assertAlmostEqual(2.20, sess_costs["44444444-bare"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.65, sess_costs["55555555-gem-ok"]["cost_usd"], places=6)
+        self.assertIsNone(sess_costs["66666666-gem-blocked"]["cost_usd"])
+        self.assertEqual({}, line.summarize_session_costs(records, since=day, until=day, anonymize=True))
+
+        # 2. export_cli: cost, daily, sessions (+ unanimous mixed-evidence check)
+        cost_rows = export_cli.build_cost_rows(records, since=day, until=day)
+        cost_entries = {(r["source"], r["model"]): r for r in cost_rows if r["row_type"] == "entry"}
+        summary_row = [r for r in cost_rows if r["row_type"] == "summary"][0]
+        self.assertEqual("priced_reference", cost_entries[("antigravity", "gemini-4-neon-s")]["status"])
+        self.assertEqual("3.15", cost_entries[("antigravity", "gemini-4-neon-s")]["estimated_cost"])
+        self.assertEqual("3", cost_entries[("antigravity", "gemini-4-neon-s")]["input_rate"])
+        self.assertEqual("priced_reference", cost_entries[("antigravity", "gemini-4-hydrogen-tiered-high")]["status"])
+        self.assertEqual("1.575", cost_entries[("antigravity", "gemini-4-hydrogen-tiered-high")]["estimated_cost"])
+        self.assertEqual("priced_reference", cost_entries[("opencode", "deepseek-v4.1-flash-free")]["status"])
+        self.assertEqual("0", cost_entries[("opencode", "deepseek-v4.1-flash-free")]["estimated_cost"])
+        self.assertEqual("0", cost_entries[("opencode", "deepseek-v4.1-flash-free")]["input_rate"])
+        self.assertEqual("priced_reference", cost_entries[("codex", "openai/gpt-bare-only")]["status"])
+        self.assertEqual("2.2", cost_entries[("codex", "openai/gpt-bare-only")]["estimated_cost"])
+        self.assertEqual("priced_reference", cost_entries[("gemini", "gemini-4-alias")]["status"])
+        self.assertEqual("1.65", cost_entries[("gemini", "gemini-4-alias")]["estimated_cost"])
+        self.assertEqual("pending", cost_entries[("opencode", "gemini-4-alias")]["status"])
+        self.assertIsNone(cost_entries[("opencode", "gemini-4-alias")]["estimated_cost"])
+        self.assertIsNone(cost_entries[("opencode", "gemini-4-alias")]["input_rate"])
+        self.assertEqual("8.575", summary_row["priced_subtotal"])
+
+        # Mixed zen_free=True + zen_free=False bucket drops zen_free unanimously (falls back to OpenRouter catalog).
+        mixed_zen = [
+            self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[1_000_000, 0, 0, 0, 0], day=day),
+            self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=False, parts=[1_000_000, 0, 0, 0, 0], day=day),
+        ]
+        mixed_cost_entries = [r for r in export_cli.build_cost_rows(mixed_zen, since=day, until=day) if r["row_type"] == "entry"]
+        self.assertEqual(1, len(mixed_cost_entries))
+        self.assertEqual("0.5", mixed_cost_entries[0]["input_rate"])
+        self.assertEqual("1", mixed_cost_entries[0]["estimated_cost"])
+
+        daily_by_key = {(r["source"], r["model"]): r for r in export_cli.build_daily_rows(records, since=day, until=day)}
+        self.assertEqual("3.15", daily_by_key[("antigravity", "gemini-4-neon-s")]["estimated_cost"])
+        self.assertEqual("0", daily_by_key[("opencode", "deepseek-v4.1-flash-free")]["estimated_cost"])
+        self.assertEqual("pending", daily_by_key[("opencode", "gemini-4-alias")]["status"])
+
+        sess_by_id = {r["session_id"]: r for r in export_cli.build_session_rows(records, since=day, until=day)}
+        self.assertEqual("3.15", sess_by_id["11111111"]["estimated_cost"])
+        self.assertEqual("0", sess_by_id["33333333"]["estimated_cost"])
+        self.assertEqual("pending", sess_by_id["66666666"]["status"])
+
+        # 3. card.build_summary (cost + prompt-cache savings)
+        card_sum = card.build_summary(records, day, day)
+        self.assertAlmostEqual(expected_total_cost, float(card_sum["total_cost"]), places=6)
+        self.assertAlmostEqual(expected_cache_savings, float(card_sum["cache_savings"]), places=6)
+        self.assertEqual(2_000_000, card_sum["unpriced_tokens"])
+
+        # 4. projects_cli.build_projects
+        proj_rep = projects_cli.build_projects(records, since=day, until=day, tz_name="UTC")
+        proj_by_name = {p["project"]: p for p in proj_rep["projects"]}
+        self.assertAlmostEqual(expected_total_cost, proj_rep["totals"]["cost_usd"], places=6)
+        self.assertEqual(2_000_000, proj_rep["totals"]["unpriced_tokens"])
+        self.assertAlmostEqual(3.15, proj_by_name["proj-neon"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.575, proj_by_name["proj-hydrogen"]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.0, proj_by_name["proj-zen"]["cost_usd"], places=6)
+        self.assertAlmostEqual(2.20, proj_by_name["proj-bare"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.65, proj_by_name["proj-gem-ok"]["cost_usd"], places=6)
+        self.assertIsNone(proj_by_name["proj-gem-blocked"]["cost_usd"])
+
+        # 5. top.build_top
+        top_rep = top.build_top(records, since=day, until=day, limit=10, today=date(2026, 12, 26))
+        self.assertAlmostEqual(expected_total_cost, top_rep["totals"]["cost_usd"], places=6)
+        self.assertEqual(2_000_000, top_rep["totals"]["unpriced_tokens"])
+        top_by_sid = {row["session"]: row for row in top_rep["sessions"]}
+        self.assertAlmostEqual(3.15, top_by_sid["11111111"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.575, top_by_sid["22222222"]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.0, top_by_sid["33333333"]["cost_usd"], places=6)
+        self.assertAlmostEqual(2.20, top_by_sid["44444444"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.65, top_by_sid["55555555"]["cost_usd"], places=6)
+        self.assertEqual(2_000_000, top_by_sid["66666666"]["unpriced_tokens"])
+
+        # 6. diff_cli.build_diff & _bucket_cost
+        diff_rep = diff_cli.build_diff(records, period="day", today=date(2026, 12, 26), tz_name="UTC")
+        self.assertAlmostEqual(expected_total_cost, diff_rep["metrics"]["cost_usd"]["current"], places=6)
+        self.assertEqual(2_000_000, diff_rep["metrics"]["unpriced_tokens"]["current"])
+        rates_now = outcomes._reference_rates()
+        self.assertEqual(
+            Decimal("2.2"),
+            diff_cli._bucket_cost({"priced_parts": {"openai/gpt-bare-only": [1_000_000, 0, 1_000_000, 0, 0]}}, rates_now),
+        )
+        self.assertEqual(
+            Decimal("0"),
+            diff_cli._bucket_cost({"priced_parts": {"gemini-4-alias": [1_000_000, 0, 0, 0, 0]}}, rates_now),
+        )
+        self.assertEqual(
+            Decimal("0"),
+            diff_cli._bucket_cost({"priced_parts": {"openai/gpt-bare-only": [1_000_000, 0, 0, 0, 0]}}, None),
+        )
+
+        # 7. audit_core._extract_priced_record, analyze_cache_efficiency, audit_cli.build_audit
+        audit_rep = audit_cli.build_audit(records, period="day", today=date(2026, 12, 26), tz_name="UTC")
+        self.assertAlmostEqual(expected_total_cost, audit_rep["metrics"]["cost_usd"]["current"], places=6)
+        self.assertEqual(2_000_000, audit_rep["metrics"]["unpriced_tokens"]["current"])
+        cache_eff = audit_core.analyze_cache_efficiency(records, rates_table=rates_now)
+        self.assertEqual(5, cache_eff["priced_records"])
+        self.assertEqual(1, cache_eff["unpriced_records"])
+        self.assertAlmostEqual(expected_cache_savings, cache_eff["overall"]["gross_read_savings_usd"], places=6)
+
+        # 8. compare_cli.simulate_model_mix (actual record rates vs target candidate replay)
+        mix_default = compare_cli.simulate_model_mix(records, {"claude-opus-5.5": 100})
+        self.assertEqual(5, mix_default["actual_priced_records"])
+        self.assertEqual(1, mix_default["actual_unpriced_records"])
+        self.assertAlmostEqual(expected_total_cost, mix_default["actual_cost_usd"], places=6)
+        mix_injected = compare_cli.simulate_model_mix(
+            records[:5], {"openai/gpt-bare-only": 100}, rates_table=rates_now,
+        )
+        self.assertTrue(mix_injected["actual_complete"])
+        self.assertAlmostEqual(expected_total_cost, mix_injected["actual_cost_usd"], places=6)
+        self.assertTrue(mix_injected["mix_complete"])
+        self.assertAlmostEqual(11.0, mix_injected["mix_cost_usd"], places=6)
+        # Target candidate model name alone must NOT falsely inherit zen_free or neon_reference,
+        # while a legitimate LiteLLM gemini/ alias target matches rates_table=None identically.
+        mix_no_leak = compare_cli.simulate_model_mix(
+            records[:1], {"gemini-4-neon-s": 100}, rates_table=rates_now,
+        )
+        self.assertFalse(mix_no_leak["mix_complete"])
+        self.assertFalse(mix_no_leak["allocations"][0]["priced"])
+        mix_gem_default = compare_cli.simulate_model_mix([records[4]], {"gemini-4-alias": 100})
+        mix_gem_injected = compare_cli.simulate_model_mix(
+            [records[4]], {"gemini-4-alias": 100}, rates_table=rates_now,
+        )
+        self.assertEqual(mix_gem_default["mix_cost_usd"], mix_gem_injected["mix_cost_usd"])
+        self.assertAlmostEqual(1.65, mix_gem_injected["mix_cost_usd"], places=6)
+
+        # 9. doctor._ccr_model_builtin_priced
+        self.assertTrue(doctor._ccr_model_builtin_priced({"model": "openai/gpt-bare-only", "input": 100, "output": 50}, rates_now))
+        self.assertFalse(doctor._ccr_model_builtin_priced({"model": "gemini-4-alias", "input": 100, "output": 50}, rates_now))
+        self.assertFalse(doctor._ccr_model_builtin_priced({"model": "gemini-4-neon-s", "input": 100, "output": 50}, rates_now))
+        self.assertFalse(doctor._ccr_model_builtin_priced({"model": "claude-opus-5.5", "input": 100}, None))

@@ -184,6 +184,13 @@ def _resolve_model(record, anonymize, overflow_names):
     return raw_model, False
 
 
+def _default_rates_table(anonymize):
+    try:
+        return outcomes._reference_rates(include_overrides=not anonymize)
+    except TypeError:
+        return outcomes._reference_rates()
+
+
 def build_daily_rows(records, *, since=None, until=None, anonymize=False,
                      rates_table=None):
     """Aggregate records by (date, source, model) with 5-part tokens and cost."""
@@ -193,7 +200,7 @@ def build_daily_rows(records, *, since=None, until=None, anonymize=False,
     if not filtered:
         return []
 
-    rates_table = outcomes._reference_rates() if rates_table is None else rates_table
+    rates_table = _default_rates_table(anonymize) if rates_table is None else rates_table
     buckets = {}
 
     for record in filtered:
@@ -314,7 +321,7 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
     if not filtered:
         return []
 
-    rates_table = outcomes._reference_rates() if rates_table is None else rates_table
+    rates_table = _default_rates_table(anonymize) if rates_table is None else rates_table
     period = _period_label(since, until)
     granularity = "day"
 
@@ -336,7 +343,46 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
         total_calls += 1
         total_tokens += reported
 
-        if hidden or bad_total:
+        if hidden:
+            unknown_calls += 1
+            unknown_tokens += reported
+            continue
+
+        # Update unanimous bucket evidence before bad_total / uncertain early
+        # continues so mixed buckets strictly match dashboard_payload.py.
+        key = (source, model)
+        bucket = by_model.get(key)
+        if bucket is None:
+            bucket = {
+                "parts": [0, 0, 0, 0, 0],
+                "calls": 0,
+                "tokens": 0,
+                "hidden": False,
+                "record_hidden": bool(record.get("hidden")),
+                "zen_free": (source == "opencode" and record.get("zen_free") is True),
+                "hydrogen_reference": (
+                    source == "antigravity"
+                    and model == "gemini-4-hydrogen-tiered-high"
+                    and record.get("hydrogen_reference") is True
+                ),
+                "neon_reference": (
+                    source == "antigravity"
+                    and model == "gemini-4-neon-s"
+                    and record.get("neon_reference") is True
+                ),
+            }
+            by_model[key] = bucket
+        else:
+            if record.get("hidden"):
+                bucket["record_hidden"] = True
+            if record.get("zen_free") is not True:
+                bucket["zen_free"] = False
+            if record.get("hydrogen_reference") is not True:
+                bucket["hydrogen_reference"] = False
+            if record.get("neon_reference") is not True:
+                bucket["neon_reference"] = False
+
+        if bad_total:
             unknown_calls += 1
             unknown_tokens += reported
             continue
@@ -347,38 +393,53 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
             unknown_tokens += reported
             continue
 
-        key = (source, model)
-        bucket = by_model.get(key)
-        if bucket is None:
-            bucket = {
-                "parts": [0, 0, 0, 0, 0],
-                "calls": 0,
-                "tokens": 0,
-                "all_priced": True,
-                "cost": Decimal(0),
-                "hidden": False,
-            }
-            by_model[key] = bucket
-
         for idx, value in enumerate(parts):
             bucket["parts"][idx] += value
         bucket["calls"] += 1
         bucket["tokens"] += reported
 
-        price = tasks._price(record, rates_table)
-        if price is None:
-            bucket["all_priced"] = False
-        else:
-            bucket["cost"] += price
-
     entries = []
+    million = Decimal(1_000_000)
     for (source, model), bucket in by_model.items():
         if not any(v > 0 for v in bucket["parts"]):
             continue
         hidden = bucket["hidden"]
-        rates = None if hidden else rates_table.get(model)
-        full_priced = (not hidden) and bucket["all_priced"] and (rates is not None)
-        if rates is not None and not hidden:
+        if hidden or bucket["record_hidden"]:
+            rates = None
+        else:
+            bucket_record = {
+                "source": source,
+                "model": model,
+                "hidden": False,
+            }
+            if bucket["zen_free"]:
+                bucket_record["zen_free"] = True
+            if bucket["hydrogen_reference"]:
+                bucket_record["hydrogen_reference"] = True
+            if bucket["neon_reference"]:
+                bucket_record["neon_reference"] = True
+            rates = outcomes._record_rates(bucket_record, rates_table)
+        valid_rates = (
+            not hidden
+            and rates is not None
+            and len(rates) == len(bucket["parts"])
+        )
+        full_priced = valid_rates and all(
+            not (part and rate is None)
+            for part, rate in zip(bucket["parts"], rates)
+        )
+        if full_priced:
+            cost = sum(
+                (
+                    Decimal(part) * rate
+                    for part, rate in zip(bucket["parts"], rates)
+                    if rate is not None and part
+                ),
+                Decimal(0),
+            ) / million
+        else:
+            cost = Decimal(0)
+        if valid_rates:
             rate_texts = [_format_rate(rate) for rate in rates]
         else:
             rate_texts = [None, None, None, None, None]
@@ -392,7 +453,7 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
             "parts": bucket["parts"],
             "rate_texts": rate_texts,
             "full_priced": full_priced,
-            "cost": bucket["cost"] if full_priced else Decimal(0),
+            "cost": cost,
             "status": status,
         })
 
@@ -499,7 +560,7 @@ def build_session_rows(records, *, since=None, until=None, anonymize=False,
     if not filtered:
         return []
 
-    rates_table = outcomes._reference_rates() if rates_table is None else rates_table
+    rates_table = _default_rates_table(anonymize) if rates_table is None else rates_table
     if anonymize and aliases is None:
         aliases = dashboard_payload._ReportAliases()
 

@@ -183,11 +183,15 @@ def _valid_hourly(values):
 
 def _price_cost_row(model_entry, parts, uncertain, part_indices, rates_table, decimal_cls):
     """Return Decimal USD for one cost row, or None when the row is unpriced."""
+    from collections.abc import Mapping
+
     if uncertain is True or model_entry.get("hidden"):
         return None
-    if not isinstance(parts, list):
+    if not isinstance(parts, list) or not isinstance(rates_table, Mapping):
         return None
-    rates = rates_table.get(model_entry.get("model"))
+    from . import outcomes
+
+    rates = outcomes._record_rates(model_entry, rates_table)
     if rates is None or len(rates) != len(_COST_COMPONENTS):
         return None
     row_cost = decimal_cls(0)
@@ -230,7 +234,11 @@ def _compute_cost_and_sources(payload, today):
             for name in _COST_COMPONENTS
         ]
         models = cost["models"]
-        rates_table = outcomes._reference_rates()
+        include_overrides = payload.get("anonymized") is not True
+        try:
+            rates_table = outcomes._reference_rates(include_overrides=include_overrides)
+        except TypeError:
+            rates_table = outcomes._reference_rates()
         for row in cost["rows"]:
             if not isinstance(row, list) or len(row) < 6:
                 continue
@@ -511,8 +519,7 @@ def summarize_session_costs(records, *, since=None, until=None, anonymize=False)
             entry[3] += raw_total
 
         parts, uncertain = readers.billing_view(record)
-        model_name = record.get("model")
-        rates = rates_table.get(model_name) if isinstance(model_name, str) else None
+        rates = outcomes._record_rates(record, rates_table)
         if uncertain or rates is None or len(rates) != len(_COST_COMPONENTS):
             entry[2] += 1
             continue

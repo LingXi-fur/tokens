@@ -720,10 +720,11 @@ def _extract_priced_record(
     model = record.get("model")
     if not isinstance(model, str) or not isinstance(rates_table, dict):
         return None, None, None
-    entry = rates_table.get(model)
+    from . import outcomes
+
+    entry = outcomes._record_rates(record, rates_table)
     if not isinstance(entry, (list, tuple)) or len(entry) != 5:
         return None, None, None
-    from . import outcomes
 
     parts, raw_rates = outcomes._model_rates(record, rates_table)
     if parts is None or raw_rates is None or len(parts) != 5 or len(raw_rates) != 5:
@@ -2816,6 +2817,8 @@ def analyze_cache_efficiency(
     total_records = 0
 
     if _is_record_sequence(records):
+        from . import outcomes
+
         for record in records:
             if not isinstance(record, dict):
                 continue
@@ -2838,9 +2841,11 @@ def analyze_cache_efficiency(
             baseline_dec = _ZERO
 
             if rates_dict is not None and isinstance(raw_model, str) and raw_model.strip():
-                checked = _validate_rate_entry(rates_dict.get(raw_model))
+                checked = _validate_rate_entry(outcomes._record_rates(record, rates_dict))
                 if checked is None and model_key != raw_model:
-                    checked = _validate_rate_entry(rates_dict.get(model_key))
+                    checked = _validate_rate_entry(
+                        outcomes._record_rates(dict(record, model=model_key), rates_dict)
+                    )
                 if checked is not None:
                     in_rate, _out_rate, cr_rate, cw_rate, _reas_rate = checked
                     missing_required = (
